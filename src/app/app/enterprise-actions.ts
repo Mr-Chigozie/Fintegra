@@ -377,6 +377,13 @@ export async function importAction(form: FormData) {
   await run(`/app/import?kind=${kind}`, async () => {
     if (!(kind in IMPORT_TEMPLATES)) throw new UserError("Choose what to import.");
     const ctx = await requireTenantWrite("data.import", "import");
-    return { msg: await runImport(actorOf(ctx), kind, String(form.get("csv") ?? ""), { date: str(form, "date") }) };
+    // An uploaded .csv file takes precedence over pasted text.
+    const file = form.get("file");
+    let csv = String(form.get("csv") ?? "");
+    if (file && typeof file === "object" && "size" in file && file.size > 0) {
+      if (file.size > 5 * 1024 * 1024) throw new UserError("The file is larger than 5 MB. Split it into smaller files.");
+      csv = (await file.text()).replace(/^\uFEFF/, "");
+    }
+    return { msg: await runImport(actorOf(ctx), kind, csv, { date: str(form, "date"), mode: str(form, "mode"), canPost: ctx.permissions.has("journal.post") }) };
   });
 }

@@ -38,6 +38,8 @@ export interface JournalInput {
   description: string;
   source: JournalSource;
   lines: JournalLineInput[];
+  /** Idempotency key for imported journals (unique per company) */
+  externalRef?: string;
 }
 
 // ─────────────────────────── helpers ───────────────────────────
@@ -171,7 +173,7 @@ export async function saveDraft(actor: Actor, input: JournalInput, id?: string):
     } else {
       const n = await nextSequence(tx, actor.tenantId, "draft");
       const created = await tx.journalEntry.create({
-        data: { ...header, tenantId: actor.tenantId, number: `DRAFT-${n}`, createdById: actor.userId },
+        data: { ...header, tenantId: actor.tenantId, number: `DRAFT-${n}`, createdById: actor.userId, externalRef: input.externalRef ?? null },
       });
       journalId = created.id;
     }

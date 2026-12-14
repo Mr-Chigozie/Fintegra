@@ -256,6 +256,56 @@ async function main() {
   check((await approveDocument(as(cfo2), fb)).includes("posted"), "company-wide single level posts the bill");
   await db.approvalRule.updateMany({ where: { tenantId: t.id }, data: { active: false } });
 
+  // ── CSV imports: invoices, bills, opening open items, journals ──
+  const { runImport } = await import("../src/lib/services/import");
+  const custC = `IC${tag}`, supC = `IS${tag}`;
+  await runImport(A, "customers", `code,name,payment_terms_days\n${custC},Import Customer,30`);
+  await runImport(A, "suppliers", `code,name,payment_terms_days\n${supC},Import Supplier,30`);
+  const invCsv = `document_ref,customer_code,date,due_date,description,account_code,line_description,quantity,unit_price,vat_percent,department_code
+X${tag}-1,${custC},${today},,Energy,4000,Energy,10,1000,7.5,
+X${tag}-1,${custC},${today},,Energy,4010,Capacity,1,500,7.5,
+X${tag}-2,${custC},${today},,Service,4010,Service,1,2000,,`;
+  const i1 = await runImport(A, "invoices", invCsv);
+  const impDocs = await db.partyDocument.findMany({ where: { tenantId: t.id, externalRef: { startsWith: `import:INVOICE:X${tag}` } }, include: { lines: true } });
+  check(/2 draft invoice/.test(i1) && impDocs.length === 2 && impDocs.every((d) => d.status === "DRAFT"), "invoice CSV creates one draft per document_ref", i1);
+  const twoLine = impDocs.find((d) => d.reference === `X${tag}-1`)!;
+  check(twoLine.lines.length === 2 && toMinor(twoLine.total) === toMinor("11287.50"), "multi-line invoice totals with VAT (10,500 + 7.5%)", twoLine.total.toString());
+  check(/2 already imported/.test(await runImport(A, "invoices", invCsv)), "re-running the same invoice file skips what was imported");
+  const docsBefore = await db.partyDocument.count({ where: { tenantId: t.id } });
+  await expectError("one bad row rejects the whole invoice file", () => runImport(A, "invoices", invCsv.replace(/X(\w+)-/g, "Y$1-").replace(",4010,Service,", ",9999,Service,")), /Row 4: unknown account 9999/);
+  check(await db.partyDocument.count({ where: { tenantId: t.id } }) === docsBefore, "nothing is created when a file is rejected");
+  const billCsv = `document_ref,supplier_code,date,due_date,description,account_code,line_description,quantity,unit_price,vat_percent,department_code\nB${tag}-1,${supC},${today},,Fuel,6110,Diesel,100,1150,7.5,`;
+  check(/1 draft bill/.test(await runImport(A, "bills", billCsv)), "bill CSV creates a draft bill");
+
+  const recvBefore = (await netBalances(t.id)).get(acc["1100"]) ?? 0n;
+  const openCsv = `type,document_ref,party_code,date,due_date,amount_outstanding,description,department_code
+INVOICE,OI${tag}-1,${custC},2025-10-31,2025-11-30,48500,October energy,
+BILL,OB${tag}-1,${supC},2025-11-15,2025-12-15,12750,Fuel,`;
+  const oi = await runImport(A, "open_items", openCsv, { date: today });
+  check(/2 open item\(s\) posted/.test(oi), "opening open items are posted", oi);
+  const recvAfter = (await netBalances(t.id)).get(acc["1100"]) ?? 0n;
+  check(recvAfter - recvBefore === toMinor("48500"), "receivables rise by the open invoice amount", { recvBefore, recvAfter });
+  const custP = await db.party.findFirstOrThrow({ where: { tenantId: t.id, code: custC } });
+  const soaO = (await statementOfAccount(t.id, custP.id, new Date("2000-01-01T00:00:00Z"), to))!;
+  check(soaO.open.some((o) => o.doc.reference === `OI${tag}-1` && o.outstanding === toMinor("48500")), "the open invoice shows on the customer's statement as unpaid", soaO.open.map((o) => o.doc.reference));
+  const oiDoc = await db.partyDocument.findFirstOrThrow({ where: { tenantId: t.id, externalRef: `import:open:INVOICE:OI${tag}-1` } });
+  check(isoDate(oiDoc.dueDate) === "2025-11-30", "the original due date is kept for ageing");
+  check(/2 already imported/.test(await runImport(A, "open_items", openCsv, { date: today })), "re-running open items skips them");
+
+  const jCsv = `journal_ref,date,description,reference,account_code,debit,credit,line_description,department_code,branch_code
+J${tag}-1,${today},Accrual,ACR,6170,1500,,Audit fee,,
+J${tag}-1,${today},Accrual,ACR,2100,,1500,Audit fee,,
+J${tag}-2,${today},Reclass,RC,6290,200,,Reclass,,
+J${tag}-2,${today},Reclass,RC,6200,,200,Reclass,,`;
+  await db.tenant.update({ where: { id: t.id }, data: { requireApproval: false } });
+  const jr = await runImport(A, "journals", jCsv, { mode: "post", canPost: true });
+  const impJ = await db.journalEntry.findMany({ where: { tenantId: t.id, externalRef: { startsWith: `import:journal:J${tag}` } } });
+  check(/2 posted/.test(jr) && impJ.length === 2 && impJ.every((j) => j.status === "POSTED"), "journal CSV posts balanced journals", jr);
+  await expectError("an unbalanced journal rejects the file", () => runImport(A, "journals", jCsv.replace(/J(\w+)-/g, "K$1-").replace(",,200,Reclass", ",,150,Reclass"), { mode: "post", canPost: true }), /does not balance/);
+  const dr = await runImport(A, "journals", jCsv.replace(/J(\w+)-/g, "D$1-"), { mode: "draft" });
+  check(/2 draft journal/.test(dr), "journal CSV can create drafts for review", dr);
+  await expectError("posting needs the journal.post permission", () => runImport(A, "journals", jCsv.replace(/J(\w+)-/g, "P$1-"), { mode: "post", canPost: false }), /permission to post/);
+
   // ── Ledger format: balances b/f and c/f, running balance, filters, two-level grouping ──
   const { generalLedgerTable } = await import("../src/lib/reporting/build");
   const yStart = new Date(`${today.slice(0, 4)}-01-01T00:00:00Z`);

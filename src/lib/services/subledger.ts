@@ -105,6 +105,44 @@ async function postDocumentTx(tx: Tx, actor: Actor, id: string) {
   return j.number;
 }
 
+/**
+ * Migration: an unpaid invoice or bill carried over from the previous system,
+ * posted at the cut-over date against Opening Balance Equity (Dr receivables /
+ * Cr 3900 for an invoice; Dr 3900 / Cr payables for a bill). The original
+ * date, number and due date are kept for ageing and statements. Skipped if
+ * the same externalRef was imported before.
+ */
+export async function importOpenItem(actor: Actor, kind: PartyDocumentKind, input: {
+  partyId: string; cutoverDate: string; originalDate: string; dueDate: string; reference: string; description: string;
+  amount: Minor; openingAccountId: string; departmentId?: string | null; externalRef: string;
+}): Promise<{ id: string; number: string; skipped: boolean }> {
+  const date = parseDate(input.cutoverDate);
+  const due = parseDate(input.dueDate);
+  if (input.amount <= 0n) throw new UserError("The outstanding amount must be greater than zero.");
+  return db.$transaction(async (tx) => {
+    const existing = await tx.partyDocument.findFirst({ where: { tenantId: actor.tenantId, externalRef: input.externalRef } });
+    if (existing) return { id: existing.id, number: existing.number, skipped: true };
+    const party = await tx.party.findFirst({ where: { id: input.partyId, tenantId: actor.tenantId, kind: partyKind(kind) } });
+    if (!party) throw new UserError(`Unknown ${kind === "INVOICE" ? "customer" : "supplier"}.`);
+    const tenant = await tx.tenant.findUniqueOrThrow({ where: { id: actor.tenantId } });
+    const n = await nextSequence(tx, actor.tenantId, kind === "INVOICE" ? "invoice" : "bill");
+    const number = kind === "INVOICE" ? `${tenant.invoicePrefix}-${String(n).padStart(6, "0")}` : `BILL-${String(n).padStart(6, "0")}`;
+    const amount = toDecimalString(input.amount);
+    const d = await tx.partyDocument.create({
+      data: {
+        tenantId: actor.tenantId, kind, number, partyId: party.id, date, dueDate: due, reference: input.reference,
+        description: `Opening balance: ${input.reference} of ${input.originalDate}${input.description ? ` · ${input.description}` : ""}`,
+        subtotal: amount, taxAmount: "0", total: amount, createdById: actor.userId, externalRef: input.externalRef,
+      },
+    });
+    await tx.partyDocumentLine.create({
+      data: { tenantId: actor.tenantId, documentId: d.id, lineNo: 1, accountId: input.openingAccountId, departmentId: input.departmentId ?? null, description: `Opening balance ${input.reference}`, quantity: "1", unitPrice: amount, amount, taxRateBp: 0, taxAmount: "0" },
+    });
+    await postDocumentTx(tx, actor, d.id);
+    return { id: d.id, number, skipped: false };
+  }, TX);
+}
+
 /** Submit: budget control for bills, then approval matrix or immediate posting. */
 export async function submitDocument(actor: Actor, id: string): Promise<{ message: string; warnings: string[] }> {
   return db.$transaction(async (tx) => {
