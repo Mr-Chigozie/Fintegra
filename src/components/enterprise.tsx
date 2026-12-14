@@ -43,21 +43,27 @@ export async function ApprovalPanel({ ctx, docType, docId, amount, status, actio
   ctx: TenantContext; docType: DocType; docId: string; amount: Minor; status: string;
   action: (f: FormData) => Promise<void>; hidden: Record<string, string>;
 }) {
-  const [st, roles] = await Promise.all([
+  const [st, roles, users] = await Promise.all([
     approvalState(db, ctx.tenant.id, docType, docId, amount),
     db.role.findMany({ where: { tenantId: ctx.tenant.id } }),
+    db.user.findMany({ where: { tenantId: ctx.tenant.id }, select: { id: true, name: true } }),
   ]);
   if (!st.required.length && !st.actions.length) return null;
   const roleName = new Map(roles.map((r) => [r.id, r.name]));
-  const canAct = status === "PENDING_APPROVAL" && st.next && st.next.roleId === ctx.user.roleId && ctx.permissions.has("documents.approve") && ctx.access.level === "FULL";
+  const userName = new Map(users.map((u) => [u.id, u.name]));
+  const dept = st.required.find((r) => r.departmentId)?.departmentId;
+  const deptRow = dept ? await db.department.findUnique({ where: { id: dept }, select: { code: true, name: true } }) : null;
+  const who = (r: { roleId: string; approverUserId?: string | null }) => r.approverUserId ? `${userName.get(r.approverUserId) ?? "Named approver"} (${roleName.get(r.roleId) ?? "role"})` : roleName.get(r.roleId) ?? "Unknown role";
+  const canAct = status === "PENDING_APPROVAL" && st.next && st.next.roleId === ctx.user.roleId && (!st.next.approverUserId || st.next.approverUserId === ctx.user.id) && ctx.permissions.has("documents.approve") && ctx.access.level === "FULL";
   const approvedLevels = new Set(st.actions.filter((a) => a.decision === "APPROVED").map((a) => a.level));
   const Hidden = () => <>{Object.entries(hidden).map(([k, v]) => <input key={k} type="hidden" name={k} value={v} />)}</>;
   return (
     <Card title="Approval matrix">
+      <p className="mb-2 text-xs text-slate-500">{deptRow ? `Chain for ${deptRow.code} ${deptRow.name}` : "Company-wide chain"}</p>
       <ol className="space-y-2 text-sm">
         {st.required.map((r) => (
           <li key={r.level} className="flex items-center justify-between gap-2">
-            <span>Level {r.level}: <b>{roleName.get(r.roleId) ?? "Unknown role"}</b> <span className="text-xs text-slate-500">(from {formatMoney(r.minAmount, ctx.tenant.baseCurrency)})</span></span>
+            <span>Level {r.level}: <b>{who(r)}</b> <span className="text-xs text-slate-500">(from {formatMoney(r.minAmount, ctx.tenant.baseCurrency)})</span></span>
             {approvedLevels.has(r.level) ? <Badge color="green">approved</Badge> : status === "PENDING_APPROVAL" && st.next?.level === r.level ? <Badge color="amber">waiting</Badge> : <Badge>pending</Badge>}
           </li>
         ))}
@@ -82,7 +88,7 @@ export async function ApprovalPanel({ ctx, docType, docId, amount, status, actio
         </div>
       )}
       {status === "PENDING_APPROVAL" && !canAct && st.next && (
-        <p className="mt-3 text-xs text-slate-500">Waiting for {roleName.get(st.next.roleId) ?? "another role"}.</p>
+        <p className="mt-3 text-xs text-slate-500">Waiting for {who(st.next)}.</p>
       )}
     </Card>
   );

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { toMinor as m } from "../accounting/money";
 import { validateJournalLines } from "../accounting/journal";
 import {
-  ageing, applyBp, approvalBlocker, autoMatch, checkBudget, csvRecords, documentJournalLines, nextApprovalLevel,
+  ageing, applyBp, approvalBlocker, autoMatch, chainFor, checkBudget, csvRecords, documentJournalLines, nextApprovalLevel,
   parseCsv, percentToBp, phasedBudget, priceLines, requiredLevels, settlementJournalLines, validateAllocations, weeklyForecast,
 } from "./calc";
 import { annualTax, computePay, DEFAULT_PAYROLL_POLICY } from "./payroll";
@@ -141,5 +141,35 @@ describe("payroll", () => {
   it("exempts income below the first band", () => {
     const p = computePay({ basic: m("60000"), housing: 0n, transport: 0n, other: 0n, annualRent: 0n, nhfMember: false }, DEFAULT_PAYROLL_POLICY);
     expect(p.paye).toBe(0n);
+  });
+});
+
+// ─────────────────────────── department chains and named approvers ───────────────────────────
+
+describe("department approval chains", () => {
+  const r = (id: string, level: number, min: bigint, roleId: string, departmentId: string | null = null, approverUserId: string | null = null) =>
+    ({ id, level, minAmount: min, roleId, departmentId, approverUserId });
+  const rules = [r("c1", 1, 0n, "approver"), r("c2", 2, 100_000_00n, "cfo"), r("o1", 1, 0n, "opsmgr", "OPS"), r("o2", 2, 0n, "cfo", "OPS", "u-cfo")];
+
+  it("uses the company-wide chain when the department has none", () => {
+    const c = chainFor(rules, ["FIN"]);
+    expect(c.departmentId).toBeNull();
+    expect(c.rules.map((x) => x.id)).toEqual(["c1", "c2"]);
+  });
+  it("uses the department's own chain instead of the company one", () => {
+    const c = chainFor(rules, ["OPS"]);
+    expect(c.departmentId).toBe("OPS");
+    expect(requiredLevels(c.rules, 5_000_00n).map((x) => x.id)).toEqual(["o1", "o2"]);
+  });
+  it("a sub-department inherits its parent's chain", () => {
+    expect(chainFor(rules, ["OPS-PLANT", "OPS"]).departmentId).toBe("OPS");
+  });
+  it("items with no department use the company chain", () => {
+    expect(chainFor(rules, []).rules.map((x) => x.id)).toEqual(["c1", "c2"]);
+  });
+  it("a named approver level blocks others holding the same role", () => {
+    const lvl = r("o2", 2, 0n, "cfo", "OPS", "u-cfo");
+    expect(approvalBlocker(lvl, { id: "u-other", roleId: "cfo" }, [], [])).toMatch(/named approver/);
+    expect(approvalBlocker(lvl, { id: "u-cfo", roleId: "cfo" }, [], [])).toBeNull();
   });
 });

@@ -293,7 +293,8 @@ export async function integrationAction(form: FormData) {
 // ─────────────────────────── Policies (configuration engine) ───────────────────────────
 
 export async function approvalRuleAction(form: FormData) {
-  await run("/app/configuration", async () => {
+  const back = str(form, "back").startsWith("/app/configuration") ? str(form, "back") : "/app/configuration";
+  await run(back, async () => {
     const ctx = await requireTenantWrite("policies.manage");
     if (str(form, "intent") === "delete") {
       const r = await db.approvalRule.findFirst({ where: { id: str(form, "id"), tenantId: ctx.tenant.id } });
@@ -310,8 +311,23 @@ export async function approvalRuleAction(form: FormData) {
     if (!role) throw new UserError("Choose a role.");
     let min;
     try { min = toMinor(str(form, "minAmount") || "0"); } catch { throw new UserError("Enter a valid amount."); }
-    const r = await db.approvalRule.create({ data: { tenantId: ctx.tenant.id, docType, level, roleId: role.id, minAmount: toDecimalString(min) } });
-    await auditTenant({ ...actorOf(ctx), action: "approval_rule.create", entityType: "ApprovalRule", entityId: r.id, details: { docType, level, role: role.name, minAmount: toDecimalString(min) } });
+    let departmentId: string | null = null, deptLabel: string | null = null;
+    if (str(form, "departmentId")) {
+      const d = await db.department.findFirst({ where: { id: str(form, "departmentId"), tenantId: ctx.tenant.id } });
+      if (!d) throw new UserError("Choose a valid department.");
+      departmentId = d.id; deptLabel = d.code;
+    }
+    let approverUserId: string | null = null, approverName: string | null = null;
+    if (str(form, "approverUserId")) {
+      const u = await db.user.findFirst({ where: { id: str(form, "approverUserId"), tenantId: ctx.tenant.id, active: true } });
+      if (!u) throw new UserError("Choose an active user.");
+      if (u.roleId !== role.id) throw new UserError(`${u.name} does not hold the ${role.name} role. Choose someone with that role, or change their role first.`);
+      approverUserId = u.id; approverName = u.name;
+    }
+    if (await db.approvalRule.findFirst({ where: { tenantId: ctx.tenant.id, docType, level, departmentId, active: true, minAmount: toDecimalString(min) } }))
+      throw new UserError("That chain already has a rule at this level from this amount. Remove it first or use a different threshold.");
+    const r = await db.approvalRule.create({ data: { tenantId: ctx.tenant.id, docType, level, roleId: role.id, minAmount: toDecimalString(min), departmentId, approverUserId } });
+    await auditTenant({ ...actorOf(ctx), action: "approval_rule.create", entityType: "ApprovalRule", entityId: r.id, details: { docType, level, role: role.name, minAmount: toDecimalString(min), department: deptLabel, approver: approverName } });
     return { msg: "Approval rule added." };
   });
 }

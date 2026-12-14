@@ -1,11 +1,11 @@
+import Link from "next/link";
 import { db } from "@/lib/db";
 import { requireTenant } from "@/lib/context";
-import { formatMoney, toMinor } from "@/lib/accounting/money";
 import { ACCOUNT_ROLES, getPolicy } from "@/lib/policies";
 import { DOC_TYPES } from "@/lib/services/approvals";
-import { Card, Empty, Field, Flash, PageHeader, type SearchParams } from "@/components/ui";
+import { Card, Field, Flash, PageHeader, type SearchParams } from "@/components/ui";
 import { SubmitButton } from "@/components/client";
-import { approvalRuleAction, savePoliciesAction } from "../enterprise-actions";
+import { savePoliciesAction } from "../enterprise-actions";
 
 export const metadata = { title: "Configuration engine" };
 
@@ -26,26 +26,21 @@ export default async function Configuration({ searchParams }: { searchParams: Se
       <PageHeader title="Configuration engine" subtitle="Business rules held as company configuration rather than code: who approves what, which accounts each module posts to, and statutory rates. A new organisation is deployed by changing these settings." />
       <Flash searchParams={searchParams} />
       <fieldset disabled={ro} className="space-y-8">
-        <Card title="Approval matrix" pad={false}>
-          <p className="px-4 pt-3 text-sm text-slate-600">Each rule applies from its minimum amount. Within a level, the rule with the highest threshold that the amount reaches decides the role, so larger amounts escalate. Approvers must hold the <i>Act on approval-matrix steps</i> permission and cannot approve their own documents.</p>
-          {rules.length === 0 ? <Empty>No rules: documents post as soon as they are submitted.</Empty> : (
-            <table className="table mt-3">
-              <thead><tr><th>Document</th><th>Level</th><th className="text-right">From amount</th><th>Approver role</th><th /></tr></thead>
-              <tbody>
-                {rules.map((r) => (
-                  <tr key={r.id}><td>{DOC_TYPES[r.docType as keyof typeof DOC_TYPES] ?? r.docType}</td><td>{r.level}</td><td className="num">{formatMoney(toMinor(r.minAmount), ctx.tenant.baseCurrency)}</td><td>{roleName.get(r.roleId) ?? "?"}</td>
-                    <td><form action={approvalRuleAction}><input type="hidden" name="intent" value="delete" /><input type="hidden" name="id" value={r.id} /><SubmitButton className="btn-ghost btn-sm">Remove</SubmitButton></form></td></tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-          <form action={approvalRuleAction} className="grid gap-2 border-t border-slate-200 p-4 sm:grid-cols-5">
-            <select name="docType" className="input">{Object.entries(DOC_TYPES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>
-            <input name="level" type="number" min={1} max={9} defaultValue={1} className="input" aria-label="Level" />
-            <input name="minAmount" placeholder="From amount" defaultValue="0" className="input text-right" />
-            <select name="roleId" className="input">{roles.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}</select>
-            <SubmitButton className="btn-secondary">Add rule</SubmitButton>
-          </form>
+        <Card title="Approval matrix" actions={<Link href="/app/configuration/approvals" className="btn-primary btn-sm">Set up approval chains</Link>}>
+          <p className="text-sm text-slate-600">Who approves each service, in which order and from what amount, with optional department-specific chains and named approvers.</p>
+          <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            {Object.entries(DOC_TYPES).map(([k, v]) => {
+              const rs = rules.filter((r) => r.docType === k);
+              const levels = new Set(rs.map((r) => r.level)).size;
+              const deptChains = new Set(rs.filter((r) => r.departmentId).map((r) => r.departmentId)).size;
+              return (
+                <Link key={k} href={`/app/configuration/approvals?service=${k}`} className="rounded-md border border-slate-200 p-3 hover:border-brand-600">
+                  <div className="text-sm font-medium">{v}</div>
+                  <div className="text-xs text-slate-500">{rs.length === 0 ? "No approval" : `${levels} level${levels === 1 ? "" : "s"}${deptChains ? ` · ${deptChains} department chain${deptChains === 1 ? "" : "s"}` : ""} · ${rs.map((r) => roleName.get(r.roleId)).filter((x, i, arr) => x && arr.indexOf(x) === i).slice(0, 2).join(", ")}`}</div>
+                </Link>
+              );
+            })}
+          </div>
         </Card>
 
         <form action={savePoliciesAction}>

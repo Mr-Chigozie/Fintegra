@@ -3,7 +3,7 @@ import { requireTenant } from "@/lib/context";
 import { PERMISSIONS, effectivePermissions, type Permission } from "@/lib/permissions";
 import { Badge, Card, Flash, PageHeader, fmtDateTime, type SearchParams } from "@/components/ui";
 import { SubmitButton } from "@/components/client";
-import { saveRoleAction, saveUserAction } from "../actions";
+import { duplicateRoleAction, saveRoleAction, saveUserAction } from "../actions";
 
 export const metadata = { title: "Users & roles" };
 
@@ -57,20 +57,26 @@ export default async function Users({ searchParams }: { searchParams: SearchPara
 
       <h2 className="mb-3 mt-10 text-lg font-semibold">Roles and permissions</h2>
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-        {roles.map((r) => <RoleCard key={r.id} role={{ ...r, permissions: effectivePermissions(r) }} readOnly={ro || r.isSystem} />)}
+        {roles.map((r) => <RoleCard key={r.id} role={{ ...r, permissions: effectivePermissions(r) }} readOnly={ro || r.isSystem} canCopy={!ro} />)}
         {!ro && <RoleCard role={null} readOnly={false} />}
       </div>
     </>
   );
 }
 
-function RoleCard({ role, readOnly }: { role: { id: string; name: string; description: string | null; permissions: string[]; isSystem: boolean } | null; readOnly: boolean }) {
+function RoleCard({ role, readOnly, canCopy = false }: { role: { id: string; name: string; description: string | null; permissions: string[]; isSystem: boolean } | null; readOnly: boolean; canCopy?: boolean }) {
   return (
-    <Card title={role ? role.name : "New custom role"} actions={role?.isSystem ? <Badge>system</Badge> : null}>
+    <Card title={role ? role.name : "New custom role"} actions={role ? (
+      <span className="flex items-center gap-2">
+        {role.isSystem && <Badge>system</Badge>}
+        {canCopy && <form action={duplicateRoleAction}><input type="hidden" name="id" value={role.id} /><SubmitButton className="btn-ghost btn-sm">Duplicate</SubmitButton></form>}
+      </span>
+    ) : null}>
       <form action={saveRoleAction} className="space-y-2">
         {role && <input type="hidden" name="id" value={role.id} />}
         {!role || !role.isSystem ? <input name="name" defaultValue={role?.name} placeholder="Role name" required className="input" disabled={readOnly} /> : <input type="hidden" name="name" value={role.name} />}
         {role?.description && <p className="text-xs text-slate-500">{role.description}</p>}
+        {role?.isSystem && <p className="text-xs text-slate-500">Built-in roles stay in step with product updates and can't be edited. Use Duplicate to make an editable copy.</p>}
         <div className="space-y-1">
           {(Object.entries(PERMISSIONS) as [Permission, string][]).map(([p, label]) => (
             <label key={p} className="flex items-start gap-2 text-xs">

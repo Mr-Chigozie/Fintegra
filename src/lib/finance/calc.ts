@@ -98,7 +98,7 @@ export function validateAllocations(allocs: { documentId: string; amount: Minor;
 
 // ─────────────────────────── Approval matrix ───────────────────────────
 
-export interface ApprovalRuleLite { id: string; level: number; minAmount: Minor; roleId: string }
+export interface ApprovalRuleLite { id: string; level: number; minAmount: Minor; roleId: string; departmentId?: string | null; approverUserId?: string | null }
 export interface ApprovalLite { level: number; userId: string; decision: string }
 
 /**
@@ -115,6 +115,19 @@ export function requiredLevels(rules: ApprovalRuleLite[], amount: Minor): Approv
   return [...byLevel.values()].sort((a, b) => a.level - b.level);
 }
 
+/**
+ * Which chain applies to an item: the rules of the nearest department in its
+ * path (the item's department, then its parent, and so on) that has rules of
+ * its own; otherwise the company-wide rules (no department).
+ */
+export function chainFor<R extends { departmentId?: string | null }>(rules: R[], departmentPath: string[]): { rules: R[]; departmentId: string | null } {
+  for (const d of departmentPath) {
+    const own = rules.filter((r) => r.departmentId === d);
+    if (own.length) return { rules: own, departmentId: d };
+  }
+  return { rules: rules.filter((r) => !r.departmentId), departmentId: null };
+}
+
 /** The next level awaiting approval, or null when every level has approved. */
 export function nextApprovalLevel(required: ApprovalRuleLite[], approvals: ApprovalLite[]): ApprovalRuleLite | null {
   const done = new Set(approvals.filter((a) => a.decision === "APPROVED").map((a) => a.level));
@@ -124,6 +137,7 @@ export function nextApprovalLevel(required: ApprovalRuleLite[], approvals: Appro
 /** Returns a reason the user may not approve, or null if they may. */
 export function approvalBlocker(rule: ApprovalRuleLite, user: { id: string; roleId: string }, preparers: (string | null | undefined)[], approvals: ApprovalLite[]): string | null {
   if (user.roleId !== rule.roleId) return "This approval level belongs to a different role.";
+  if (rule.approverUserId && rule.approverUserId !== user.id) return "This approval level is assigned to a named approver.";
   if (preparers.includes(user.id)) return "Segregation of duties: you cannot approve a document you prepared or submitted.";
   if (approvals.some((a) => a.decision === "APPROVED" && a.userId === user.id)) return "You have already approved this document at an earlier level.";
   return null;

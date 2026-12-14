@@ -330,6 +330,7 @@ model User {
   createdAt    DateTime  @default(now())
 
   notifications Notification[]
+  approvalRules ApprovalRule[] @relation("RuleApprover")
 
   @@unique([tenantId, email])
 }
@@ -361,6 +362,7 @@ model Department {
   budgetLines   BudgetLine[]
   employees     Employee[]
   documentLines PartyDocumentLine[]
+  approvalRules ApprovalRule[]
 
   @@unique([tenantId, code])
 }
@@ -752,17 +754,23 @@ model SettlementAllocation {
 
 /// Approval matrix: who approves what, from which amount, in which order
 model ApprovalRule {
-  id        String   @id @default(cuid())
-  tenantId  String
-  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  id             String      @id @default(cuid())
+  tenantId       String
+  tenant         Tenant      @relation(fields: [tenantId], references: [id])
   /// INVOICE | BILL | RECEIPT | PAYMENT | BUDGET | PAYROLL
-  docType   String
+  docType        String
   /// Applies when the document total is at least this amount
-  minAmount Decimal  @default(0) @db.Decimal(20, 2)
-  level     Int
-  roleId    String
-  active    Boolean  @default(true)
-  createdAt DateTime @default(now())
+  minAmount      Decimal     @default(0) @db.Decimal(20, 2)
+  level          Int
+  roleId         String
+  /// Optional: applies only to items of this department (and its sub-departments)
+  departmentId   String?
+  department     Department? @relation(fields: [departmentId], references: [id])
+  /// Optional: only this user (who must hold the role) may approve at this level
+  approverUserId String?
+  approverUser   User?       @relation("RuleApprover", fields: [approverUserId], references: [id])
+  active         Boolean     @default(true)
+  createdAt      DateTime    @default(now())
 
   @@index([tenantId, docType])
 }

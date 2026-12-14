@@ -289,6 +289,24 @@ export async function saveRoleAction(form: FormData) {
   ok("/app/users", "Role saved.");
 }
 
+/** Copy any role (built-in ones included) into a new custom role that can be edited. */
+export async function duplicateRoleAction(form: FormData) {
+  try {
+    const ctx = await requireTenantWrite("users.manage");
+    const src = await db.role.findFirst({ where: { id: str(form, "id"), tenantId: ctx.tenant.id } });
+    if (!src) throw new UserError("Role not found.");
+    const names = new Set((await db.role.findMany({ where: { tenantId: ctx.tenant.id }, select: { name: true } })).map((r) => r.name));
+    let name = `${src.name} (copy)`;
+    for (let n = 2; names.has(name); n++) name = `${src.name} (copy ${n})`;
+    const permissions = effectivePermissions(src);
+    const r = await db.role.create({ data: { tenantId: ctx.tenant.id, name, description: src.description ? `Based on ${src.name}` : null, permissions } });
+    await audit(ctx, "role.duplicate", "Role", r.id, { from: src.name, name, permissions });
+  } catch (e) {
+    fail("/app/users", e);
+  }
+  ok("/app/users", "Role copied. Rename it and adjust its permissions below.");
+}
+
 // ─────────────────────────── Subscription ───────────────────────────
 
 /** Billing actions stay available when read-only so customers can renew. */

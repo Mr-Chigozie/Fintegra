@@ -9,7 +9,7 @@ export const metadata = { title: "Approvals" };
 
 export default async function Approvals({ searchParams }: { searchParams: SearchParams }) {
   const ctx = await requireTenant();
-  const [items, journals] = await Promise.all([approvalInbox(ctx.tenant.id, ctx.user.roleId), pendingApprovals(ctx.tenant.id)]);
+  const [items, journals] = await Promise.all([approvalInbox(ctx.tenant.id, ctx.user.roleId, ctx.user.id), pendingApprovals(ctx.tenant.id)]);
   const mine = items.filter((i) => i.mine);
   const others = items.filter((i) => !i.mine);
   const Table = ({ rows }: { rows: typeof items }) => rows.length === 0 ? <Empty>Nothing here.</Empty> : (

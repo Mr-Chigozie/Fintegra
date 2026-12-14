@@ -23,7 +23,7 @@ export default async function Dashboard({ searchParams }: { searchParams: Search
     db.journalEntry.findMany({ where: { tenantId: tid }, orderBy: [{ createdAt: "desc" }], take: 8 }),
     has("receivables") ? openDocuments(tid, "INVOICE") : null,
     has("payables") ? openDocuments(tid, "BILL") : null,
-    approvalInbox(tid, ctx.user.roleId),
+    approvalInbox(tid, ctx.user.roleId, ctx.user.id),
     has("banking") && can(ctx, "reports.view") ? cashPosition(tid) : null,
     has("budgets") && can(ctx, "reports.view") ? approvedBudgetFor(db, tid, new Date()).then((b) => (b ? budgetVsActual(tid, b.budget.id, new Date()) : null)) : null,
   ]);

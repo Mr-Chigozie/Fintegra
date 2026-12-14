@@ -74,10 +74,11 @@ export async function resolveRequests(tx: Client, tenantId: string, entityType: 
 }
 
 /** Tell every user holding `roleId` that an item waits for them at `level`. */
-export async function notifyApprovalNeeded(tx: Client, tenantId: string, docType: AlertDocType, docId: string, roleId: string, level: number, exclude: string[] = []) {
+export async function notifyApprovalNeeded(tx: Client, tenantId: string, docType: AlertDocType, docId: string, roleId: string, level: number, exclude: string[] = [], approverUserId?: string | null) {
   const ref = await docRef(tx, tenantId, docType, docId);
   if (!ref) return 0;
-  const users = await tx.user.findMany({ where: { tenantId, roleId, active: true, id: { notIn: [...exclude, ...ref.preparers] } }, select: { id: true } });
+  // A named approver gets the alert alone; otherwise everyone holding the role.
+  const users = await tx.user.findMany({ where: { tenantId, roleId, active: true, ...(approverUserId ? { id: approverUserId } : {}), NOT: { id: { in: [...exclude, ...ref.preparers] } } }, select: { id: true } });
   return create(tx, tenantId, users.map((u) => u.id), {
     kind: "APPROVAL_REQUEST", title: `Approval needed: ${ref.label}`,
     body: `${ref.label} for ${formatMoney(ref.amount, ref.currency)} is waiting for your approval (level ${level}).`,

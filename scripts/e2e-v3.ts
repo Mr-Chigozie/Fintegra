@@ -225,6 +225,37 @@ async function main() {
   const del = await deliverNotifications({ limit: 500 });
   check(del.sent + del.skipped + del.failed > 0 && (await db.notification.count({ where: { tenantId: t.id, emailStatus: "PENDING" } })) === 0, "alert emails processed (skipped when SMTP is not configured)", del);
 
+  // ── Department approval chains and named approvers ──
+  await db.budget.updateMany({ where: { tenantId: t.id, control: "BLOCK" }, data: { control: "WARN" } });
+  const opsD = await db.department.create({ data: { tenantId: t.id, code: `OP${tag}`, name: "Operations" } });
+  const plantD = await db.department.create({ data: { tenantId: t.id, code: `PL${tag}`, name: "Plant", parentId: opsD.id } });
+  const finD = await db.department.create({ data: { tenantId: t.id, code: `FN${tag}`, name: "Finance" } });
+  const apRole = await db.role.findFirstOrThrow({ where: { tenantId: t.id, name: "Approver" } });
+  const opsRole = await db.role.create({ data: { tenantId: t.id, name: `Ops Manager ${tag}`, permissions: ["documents.approve", "reports.view"] } });
+  const mk = (name: string, roleId: string) => db.user.create({ data: { tenantId: t.id, email: `${name.toLowerCase()}-${tag}@demo.test`, name: `${name} ${tag}`, passwordHash: "x", roleId } });
+  const opsMgr = await mk("OpsMgr", opsRole.id), cfo1 = await mk("CfoOne", apRole.id), cfo2 = await mk("CfoTwo", apRole.id);
+  const as = (u: { id: string; name: string; roleId: string }) => ({ tenantId: t.id, userId: u.id, userName: u.name, roleId: u.roleId });
+  await db.approvalRule.updateMany({ where: { tenantId: t.id }, data: { active: false } });
+  await db.approvalRule.create({ data: { tenantId: t.id, docType: "BILL", level: 1, minAmount: "0", roleId: apRole.id } });
+  await db.approvalRule.create({ data: { tenantId: t.id, docType: "BILL", level: 1, minAmount: "0", roleId: opsRole.id, departmentId: opsD.id } });
+  await db.approvalRule.create({ data: { tenantId: t.id, docType: "BILL", level: 2, minAmount: "0", roleId: apRole.id, departmentId: opsD.id, approverUserId: cfo1.id } });
+  const sup2 = await db.party.create({ data: { tenantId: t.id, kind: "SUPPLIER", code: `D${tag}`, name: "Dept Chain Supplier" } });
+  const billFor = async (deptId: string, amt: string) => {
+    const id = await saveDocument(A, "BILL", { partyId: sup2.id, date: today, description: "Dept chain", lines: [{ accountId: acc["6290"], departmentId: deptId, description: "x", quantity: "1", unitPrice: amt, taxRateBp: 0 }] });
+    await submitDocument(A, id); return id;
+  };
+  const pb = await billFor(plantD.id, "3000");
+  check(!!(await inbox(opsMgr.id, "APPROVAL_REQUEST", pb)) && !(await inbox(cfo1.id, "APPROVAL_REQUEST", pb)), "sub-department bill goes to the parent department's level 1 (Ops Manager) only");
+  await expectError("a company-chain approver cannot act on a department-chain level", () => approveDocument(as(cfo2), pb), /different role/);
+  await approveDocument(as(opsMgr), pb);
+  check(!!(await inbox(cfo1.id, "APPROVAL_REQUEST", pb)) && !(await inbox(cfo2.id, "APPROVAL_REQUEST", pb)), "level 2 alert goes to the named approver only");
+  await expectError("another user with the same role cannot approve a named level", () => approveDocument(as(cfo2), pb), /named approver/);
+  check((await approveDocument(as(cfo1), pb)).includes("posted"), "named approver approves and the bill posts");
+  const fb = await billFor(finD.id, "2000");
+  check(!!(await inbox(cfo2.id, "APPROVAL_REQUEST", fb)) && !(await inbox(opsMgr.id, "APPROVAL_REQUEST", fb)), "a department without its own chain uses the company-wide chain");
+  check((await approveDocument(as(cfo2), fb)).includes("posted"), "company-wide single level posts the bill");
+  await db.approvalRule.updateMany({ where: { tenantId: t.id }, data: { active: false } });
+
   // ── Ledger format: balances b/f and c/f, running balance, filters, two-level grouping ──
   const { generalLedgerTable } = await import("../src/lib/reporting/build");
   const yStart = new Date(`${today.slice(0, 4)}-01-01T00:00:00Z`);
