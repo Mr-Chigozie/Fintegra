@@ -9,6 +9,8 @@ import { db } from "../db";
 import { toMinor, type Minor } from "../accounting/money";
 import type { Cell, CellKind, Column, ReportTable, Row } from "./table";
 import { matches, parseSelection } from "./layout";
+import { isDebitNormal, type AccountType } from "../accounting/types";
+import { SOURCE_LABELS } from "../reference";
 
 export type FieldKind = "text" | "money" | "date" | "number";
 export interface FieldDef { key: string; label: string; kind: FieldKind }
@@ -18,7 +20,11 @@ export interface TableDefinition {
   sortBy?: string;
   sortDir?: "asc" | "desc";
   groupBy?: string;
+  /** Second grouping level inside the first, with its own subtotals */
+  groupBy2?: string;
   totals?: boolean;
+  /** Ledger datasets grouped by account: balance brought forward, running balance, balance carried forward */
+  balances?: boolean;
   filters: Record<string, string>;
 }
 type Rec = Record<string, string | Minor | Date | number | null>;
@@ -30,6 +36,18 @@ interface Dataset {
   fields: FieldDef[];
   filters: FilterDef[];
   load(tenantId: string, from: Date, to: Date, f: Record<string, string>): Promise<Rec[]>;
+  /** Opening balance per account (keyed by the "account" field) for running balances */
+  openings?(tenantId: string, from: Date, f: Record<string, string>): Promise<Map<string, { opening: Minor; debitNormal: boolean }>>;
+}
+
+/** Account fields a ledger can be grouped by when balances are shown. */
+const ACCOUNT_FIELDS = new Set(["account", "accountCode", "accountName"]);
+
+async function glAccounts(tenantId: string, f: Record<string, string>) {
+  const accounts = await db.account.findMany({ where: { tenantId } });
+  if (!f.accounts?.trim()) return accounts;
+  const sel = parseSelection(f.accounts);
+  return accounts.filter((a) => matches(sel, a));
 }
 
 const m = (v: { toString(): string } | null | undefined) => (v == null ? 0n : toMinor(v));
@@ -46,13 +64,21 @@ export const DATASETS: Record<string, Dataset> = {
       { key: "department", label: "Department", kind: "text" }, { key: "branch", label: "Branch", kind: "text" }, { key: "costCentre", label: "Cost centre", kind: "text" },
       { key: "debit", label: "Debit", kind: "money" }, { key: "credit", label: "Credit", kind: "money" }, { key: "net", label: "Net (Dr − Cr)", kind: "money" },
     ],
-    filters: [{ key: "accounts", label: "Accounts", hint: "Selection, e.g. 6000-6999 or subtype:REVENUE" }, { key: "department", label: "Department code" }],
+    filters: [
+      { key: "accounts", label: "Accounts", hint: "Selection, e.g. 6000-6999 or subtype:REVENUE" },
+      { key: "department", label: "Department code" },
+      { key: "branch", label: "Branch code" },
+      { key: "source", label: "Source", options: [["", "All sources"], ...Object.entries(SOURCE_LABELS)] },
+    ],
     async load(tenantId, from, to, f) {
-      const accounts = await db.account.findMany({ where: { tenantId } });
-      let ids: string[] | undefined;
-      if (f.accounts?.trim()) { const sel = parseSelection(f.accounts); ids = accounts.filter((a) => matches(sel, a)).map((a) => a.id); }
+      const ids = f.accounts?.trim() ? (await glAccounts(tenantId, f)).map((a) => a.id) : undefined;
       const lines = await db.journalLine.findMany({
-        where: { tenantId, ...(ids ? { accountId: { in: ids } } : {}), ...(f.department ? { department: { code: f.department.toUpperCase() } } : {}), journalEntry: { tenantId, status: "POSTED", date: { gte: from, lte: to } } },
+        where: {
+          tenantId, ...(ids ? { accountId: { in: ids } } : {}),
+          ...(f.department ? { department: { code: f.department.toUpperCase() } } : {}),
+          ...(f.branch ? { branch: { code: f.branch.toUpperCase() } } : {}),
+          journalEntry: { tenantId, status: "POSTED", date: { gte: from, lte: to }, ...(f.source ? { source: f.source as never } : {}) },
+        },
         include: { journalEntry: true, account: true, department: true, branch: true, costCentre: true },
         orderBy: [{ journalEntry: { date: "asc" } }, { lineNo: "asc" }], take: 20000,
       });
@@ -62,6 +88,22 @@ export const DATASETS: Record<string, Dataset> = {
         department: l.department ? `${l.department.code} ${l.department.name}` : null, branch: l.branch?.name ?? null, costCentre: l.costCentre?.name ?? null,
         debit: m(l.debit), credit: m(l.credit), net: m(l.debit) - m(l.credit),
       }));
+    },
+    async openings(tenantId, from, f) {
+      const accounts = await glAccounts(tenantId, f);
+      const dayBefore = new Date(from.getTime() - 86_400_000);
+      const rows = await db.journalLine.groupBy({
+        by: ["accountId"],
+        where: {
+          tenantId, accountId: { in: accounts.map((a) => a.id) },
+          ...(f.department ? { department: { code: f.department.toUpperCase() } } : {}),
+          ...(f.branch ? { branch: { code: f.branch.toUpperCase() } } : {}),
+          journalEntry: { tenantId, status: "POSTED", date: { lte: dayBefore }, ...(f.source ? { source: f.source as never } : {}) },
+        },
+        _sum: { debit: true, credit: true },
+      });
+      const net = new Map(rows.map((r) => [r.accountId, m(r._sum.debit) - m(r._sum.credit)]));
+      return new Map(accounts.map((a) => [`${a.code} ${a.name}`, { opening: net.get(a.id) ?? 0n, debitNormal: isDebitNormal(a.type as AccountType) }]));
     },
   },
   documents: {
@@ -200,6 +242,13 @@ export function validateTable(dataset: string, def: TableDefinition): string[] {
   for (const c of def.columns) if (!keys.has(c.field)) errors.push(`Unknown field ${c.field}.`);
   if (def.sortBy && !keys.has(def.sortBy)) errors.push("Unknown sort field.");
   if (def.groupBy && !keys.has(def.groupBy)) errors.push("Unknown grouping field.");
+  if (def.groupBy2 && !keys.has(def.groupBy2)) errors.push("Unknown second grouping field.");
+  if (def.groupBy2 && !def.groupBy) errors.push("Choose the first grouping before a second one.");
+  if (def.groupBy2 && def.groupBy2 === def.groupBy) errors.push("The two groupings must be different fields.");
+  if (def.balances) {
+    if (!ds.openings) errors.push("Running balances are available for ledger lines only.");
+    else if (!def.groupBy || !ACCOUNT_FIELDS.has(def.groupBy) || def.groupBy2) errors.push("Running balances need the layout grouped by account (Account, Account code or Account name) with no second grouping.");
+  }
   if (def.filters.accounts) try { parseSelection(def.filters.accounts); } catch (e) { errors.push((e as Error).message); }
   return errors;
 }
@@ -213,29 +262,75 @@ export async function runTable(tenantId: string, dataset: string, def: TableDefi
   const cols = def.columns.map((c) => ({ ...fields.get(c.field)!, label: c.label?.trim() || fields.get(c.field)!.label }));
   const dir = def.sortDir === "desc" ? -1 : 1;
   const sorted = [...recs].sort((a, b) => {
-    if (def.groupBy) { const g = compare(a[def.groupBy], b[def.groupBy]); if (g) return g; }
+    for (const gf of [def.groupBy, def.groupBy2]) if (gf) { const g = compare(a[gf], b[gf]); if (g) return g; }
     return def.sortBy ? compare(a[def.sortBy], b[def.sortBy]) * dir : 0;
   });
   const cell = (r: Rec, f: FieldDef): Cell => { const v = r[f.key]; return v instanceof Date ? fmt(v) : (v as Cell) ?? null; };
-  const sumRow = (rs: Rec[], label: string, style: Row["style"]): Row => ({
+  const hasMoney = cols.some((c) => c.kind === "money");
+  const sumRow = (rs: Rec[], label: string, style: Row["style"], extra: Cell[] = []): Row => ({
     style,
-    cells: cols.map((f, i) => (f.kind === "money" ? rs.reduce((t, r) => t + ((r[f.key] as Minor | null) ?? 0n), 0n) : i === 0 ? label : null)),
+    cells: [...cols.map((f, i) => (f.kind === "money" ? rs.reduce((t, r) => t + ((r[f.key] as Minor | null) ?? 0n), 0n) : i === 0 ? label : null)), ...extra],
   });
-  const rows: Row[] = [];
-  if (def.groupBy) {
-    const gf = fields.get(def.groupBy)!;
-    let i = 0;
-    while (i < sorted.length) {
-      const key = sorted[i][def.groupBy];
-      const group: Rec[] = [];
-      while (i < sorted.length && compare(sorted[i][def.groupBy], key) === 0) group.push(sorted[i++]);
-      const label = key instanceof Date ? fmt(key) : key === null || key === undefined || key === "" ? `(no ${gf.label.toLowerCase()})` : String(key);
-      rows.push({ cells: [label], style: "heading" });
-      for (const r of group) rows.push({ cells: cols.map((f) => cell(r, f)), indent: 1 });
-      if (def.totals && cols.some((c) => c.kind === "money")) rows.push(sumRow(group, `Total ${label}`, "subtotal"));
+  const labelOf = (key: Rec[string], field: FieldDef) =>
+    key instanceof Date ? fmt(key) : key === null || key === undefined || key === "" ? `(no ${field.label.toLowerCase()})` : String(key);
+  const split = (rs: Rec[], field: string) => {
+    const out: { key: Rec[string]; recs: Rec[] }[] = [];
+    for (const r of rs) {
+      const last = out[out.length - 1];
+      if (last && compare(last.key, r[field]) === 0) last.recs.push(r);
+      else out.push({ key: r[field], recs: [r] });
     }
-  } else for (const r of sorted) rows.push({ cells: cols.map((f) => cell(r, f)) });
-  if (def.totals && cols.some((c) => c.kind === "money")) rows.push(sumRow(sorted, `Total (${sorted.length} ${sorted.length === 1 ? "row" : "rows"})`, "grand"));
+    return out;
+  };
+  const rows: Row[] = [];
+  const subtitleNotes: string[] = [];
+
+  if (def.balances && ds.openings && def.groupBy) {
+    sorted.sort((x, y) => compare(x.account, y.account) || (def.sortBy ? compare(x[def.sortBy], y[def.sortBy]) * dir : 0));
+    // Ledger with balances: every matching account with an opening balance or
+    // movement, b/f row, lines with a running balance, c/f row.
+    const openings = await ds.openings(tenantId, from, def.filters ?? {});
+    // Openings are keyed by "code name"; grouping by code or name is the same split.
+    const groups = new Map(split(sorted, "account").map((g) => [String(g.key ?? ""), g.recs]));
+    const keys = [...new Set([...[...openings.entries()].filter(([, o]) => o.opening !== 0n).map(([k]) => k), ...groups.keys()])]
+      .sort((x, y) => x.localeCompare(y, undefined, { numeric: true }));
+    const blanks = cols.map(() => null as Cell);
+    const balanceRow = (label: string, bal: Minor, style: Row["style"]): Row => ({ style, cells: [label, ...blanks.slice(1), bal] });
+    let totalOpening = 0n, totalClosing = 0n;
+    for (const key of keys) {
+      const recs = groups.get(key) ?? [];
+      const o = openings.get(key) ?? { opening: 0n, debitNormal: true };
+      const sign = o.debitNormal ? 1n : -1n;
+      let running = o.opening;
+      rows.push({ cells: [`${key} · ${o.debitNormal ? "Dr" : "Cr"} balance`], style: "heading" });
+      rows.push(balanceRow(`Balance brought forward ${fmt(from)}`, o.opening * sign, "subtotal"));
+      for (const r of recs) {
+        running += ((r.debit as Minor | null) ?? 0n) - ((r.credit as Minor | null) ?? 0n);
+        rows.push({ cells: [...cols.map((f) => cell(r, f)), running * sign], indent: 1 });
+      }
+      if (def.totals && hasMoney && recs.length) rows.push(sumRow(recs, "Movement in period", "subtotal", [null]));
+      rows.push(balanceRow(`Balance carried forward ${fmt(to)}`, running * sign, "total"));
+      totalOpening += o.opening; totalClosing += running;
+    }
+    if (def.totals && hasMoney) rows.push(sumRow(sorted, `Total (${keys.length} ${keys.length === 1 ? "account" : "accounts"}, ${sorted.length} lines)`, "grand", [null]));
+    if (def.filters?.source) subtitleNotes.push(`Source: ${SOURCE_LABELS[def.filters.source] ?? def.filters.source} only; balances include that source only.`);
+    const columns: Column[] = [...cols.map((f) => ({ label: f.label, kind: kindOf(f.kind) })), { label: "Balance", kind: "money" }];
+    return { title, subtitle: [...subtitle, ...subtitleNotes], columns, rows, landscape: columns.length > 6 };
+  }
+
+  const emit = (rs: Rec[], levels: string[], indent: number) => {
+    if (!levels.length) { for (const r of rs) rows.push({ cells: cols.map((f) => cell(r, f)), ...(indent ? { indent } : {}) }); return; }
+    const [field, ...rest] = levels;
+    const fd = fields.get(field)!;
+    for (const g of split(rs, field)) {
+      const label = labelOf(g.key, fd);
+      rows.push({ cells: [label], style: "heading", ...(indent ? { indent } : {}) });
+      emit(g.recs, rest, indent + 1);
+      if (def.totals && hasMoney) rows.push({ ...sumRow(g.recs, `Total ${label}`, "subtotal"), ...(indent ? { indent } : {}) });
+    }
+  };
+  emit(sorted, [def.groupBy, def.groupBy2].filter((g): g is string => !!g), 0);
+  if (def.totals && hasMoney) rows.push(sumRow(sorted, `Total (${sorted.length} ${sorted.length === 1 ? "row" : "rows"})`, "grand"));
   const columns: Column[] = cols.map((f) => ({ label: f.label, kind: kindOf(f.kind) }));
   return { title, subtitle, columns, rows, landscape: columns.length > 6 };
 }

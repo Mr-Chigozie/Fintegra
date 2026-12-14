@@ -2,8 +2,12 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { db } from "@/lib/db";
 import { requireTenant } from "@/lib/context";
-import { MEASURES, type StatementDefinition } from "@/lib/reporting/layout";
-import { DATASETS, type TableDefinition } from "@/lib/reporting/datasets";
+import { MEASURES, matches, parseSelection, type StatementDefinition } from "@/lib/reporting/layout";
+import { DATASETS, runTable, type TableDefinition } from "@/lib/reporting/datasets";
+import { runStatementLayout, type StatementRun } from "@/lib/reporting/run";
+import type { ReportTable } from "@/lib/reporting/table";
+import { reportRange } from "@/lib/reports";
+import { ReportTableView, RangeForm } from "@/components/report-table";
 import { SUBTYPE_LABELS } from "@/lib/accounting/types";
 import { Card, Field, Flash, PageHeader, sp, type SearchParams } from "@/components/ui";
 import { SubmitButton } from "@/components/client";
@@ -19,7 +23,26 @@ export default async function EditLayout({ params, searchParams }: { params: Pro
   const l = await db.reportLayout.findFirst({ where: { id, tenantId: ctx.tenant.id } });
   if (!l) notFound();
   const q = await searchParams;
-  const depts = await db.department.findMany({ where: { tenantId: ctx.tenant.id, active: true }, orderBy: { code: "asc" } });
+  const [depts, accounts] = await Promise.all([
+    db.department.findMany({ where: { tenantId: ctx.tenant.id, active: true }, orderBy: { code: "asc" } }),
+    db.account.findMany({ where: { tenantId: ctx.tenant.id, isActive: true }, orderBy: { code: "asc" }, select: { id: true, code: true, name: true, type: true, subtype: true } }),
+  ]);
+
+  // Live preview: the saved layout run for the chosen period (default: year to date).
+  const range = reportRange(q, ctx.tenant.fyStartMonth);
+  const fmt = (d: Date) => d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+  let preview: ReportTable | null = null, previewError: string | null = null, cover: Pick<StatementRun, "missing" | "doubled"> | null = null;
+  try {
+    if (l.kind === "STATEMENT") {
+      const r = await runStatementLayout(ctx.tenant, l.definition as unknown as StatementDefinition, range, l.name);
+      preview = r.table; cover = r;
+    } else {
+      preview = await runTable(ctx.tenant.id, l.dataset!, l.definition as unknown as TableDefinition, range.from, range.to, l.name, [`For the period ${fmt(range.from)} to ${fmt(range.to)} · amounts in ${ctx.tenant.baseCurrency}`]);
+    }
+  } catch (e) { previewError = (e as Error).message; }
+  const PREVIEW_ROWS = 60;
+  const shown = preview && preview.rows.length > PREVIEW_ROWS ? { ...preview, rows: preview.rows.slice(0, PREVIEW_ROWS) } : preview;
+  const isBalance = l.kind === "STATEMENT" && (l.definition as unknown as StatementDefinition).basis === "BALANCE";
   const ro = ctx.access.level !== "FULL";
   return (
     <>
@@ -36,7 +59,7 @@ export default async function EditLayout({ params, searchParams }: { params: Pro
             </div>
           </Card>
           {l.kind === "STATEMENT"
-            ? <StatementEditor def={l.definition as unknown as StatementDefinition} extraRows={Number(sp(q.rows)) || 0} depts={depts.map((d) => d.code)} />
+            ? <StatementEditor def={l.definition as unknown as StatementDefinition} extraRows={Number(sp(q.rows)) || 0} depts={depts.map((d) => d.code)} accounts={accounts} />
             : <TableEditor def={l.definition as unknown as TableDefinition} dataset={l.dataset!} />}
           <div className="flex flex-wrap gap-2">
             <SubmitButton name="intent" value="save">Save</SubmitButton>
@@ -46,11 +69,44 @@ export default async function EditLayout({ params, searchParams }: { params: Pro
           </div>
         </fieldset>
       </form>
+
+      <section className="mt-10">
+        <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold">Preview</h2>
+            <p className="text-sm text-slate-500">The saved layout run on your posted figures. Save to refresh it.{preview && preview.rows.length > PREVIEW_ROWS ? ` Showing the first ${PREVIEW_ROWS} of ${preview.rows.length} rows; run the layout for all of them.` : ""}</p>
+          </div>
+          <RangeForm from={range.fromStr} to={range.toStr} asAt={isBalance} />
+        </div>
+        {previewError && <div className="rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">This layout cannot run yet: {previewError}</div>}
+        {cover && (cover.missing.length > 0 || cover.doubled.length > 0) && (
+          <div className="mb-4 rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            {cover.missing.length > 0 && <p><b>Not covered:</b> {cover.missing.length} account(s) with activity are in no row: {cover.missing.slice(0, 12).map((a) => `${a.code} ${a.name}`).join(", ")}{cover.missing.length > 12 ? "…" : ""}. Add them to a row so the statement agrees with the ledger.</p>}
+            {cover.doubled.length > 0 && <p className="mt-1"><b>Counted twice:</b> {cover.doubled.slice(0, 12).map((a) => a.code).join(", ")} appear in more than one accounts row.</p>}
+          </div>
+        )}
+        {cover && cover.missing.length === 0 && cover.doubled.length === 0 && <p className="mb-3 text-sm text-emerald-700">✓ Every account with activity is counted exactly once.</p>}
+        {shown && <ReportTableView t={shown} company={ctx.tenant.legalName || ctx.tenant.name} />}
+      </section>
     </>
   );
 }
 
-function StatementEditor({ def, extraRows, depts }: { def: StatementDefinition; extraRows: number; depts: string[] }) {
+type Acct = { id: string; code: string; name: string; type: string; subtype: string };
+
+/** How many accounts a row's selection picks up, for the hint under the input. */
+function selectionHint(select: string | undefined, accounts: Acct[]): { text: string; title: string; bad: boolean } | null {
+  if (!select?.trim()) return null;
+  try {
+    const sel = parseSelection(select);
+    const hit = accounts.filter((a) => matches(sel, a as never));
+    if (!hit.length) return { text: "Matches no accounts", title: "", bad: true };
+    const list = hit.map((a) => `${a.code} ${a.name}`);
+    return { text: `${hit.length} account${hit.length === 1 ? "" : "s"}: ${hit.slice(0, 4).map((a) => a.code).join(", ")}${hit.length > 4 ? "…" : ""}`, title: list.join("\n"), bad: false };
+  } catch (e) { return { text: (e as Error).message, title: "", bad: true }; }
+}
+
+function StatementEditor({ def, extraRows, depts, accounts }: { def: StatementDefinition; extraRows: number; depts: string[]; accounts: Acct[] }) {
   const rows = [...def.rows, ...Array.from({ length: Math.max(extraRows - def.rows.length, def.rows.length ? 3 : 10) }, () => null)];
   const cols = [...def.columns, ...Array.from({ length: Math.max(0, 6 - def.columns.length) }, () => null)];
   return (
@@ -74,6 +130,7 @@ function StatementEditor({ def, extraRows, depts }: { def: StatementDefinition; 
           </tbody>
         </table>
         <datalist id="dept-codes">{depts.map((d) => <option key={d} value={d} />)}</datalist>
+        <datalist id="account-codes">{accounts.map((a) => <option key={a.id} value={a.code}>{a.name}</option>)}</datalist>
       </Card>
       <Card title="Rows" pad={false}>
         <input type="hidden" name="rowCount" value={rows.length} />
@@ -94,7 +151,8 @@ function StatementEditor({ def, extraRows, depts }: { def: StatementDefinition; 
                   <td><input name={`row_id_${i}`} defaultValue={r?.id ?? ""} className="input w-24 font-mono" placeholder="e.g. revenue" /></td>
                   <td><input name={`row_label_${i}`} defaultValue={r?.label ?? ""} className="input min-w-48" /></td>
                   <td className="min-w-72">
-                    <input name={`row_select_${i}`} defaultValue={r?.select ?? ""} className="input mb-1 font-mono" placeholder="accounts: 4000-4999, subtype:REVENUE, !4150" />
+                    <input name={`row_select_${i}`} defaultValue={r?.select ?? ""} list="account-codes" className="input mb-1 font-mono" placeholder="accounts: 4000-4999, subtype:REVENUE, !4150" />
+                    {(() => { const h = r?.type === "accounts" ? selectionHint(r.select, accounts) : null; return h ? <p className={`mb-1 text-[11px] ${h.bad ? "text-red-700" : "text-slate-500"}`} title={h.title}>{h.text}</p> : null; })()}
                     <input name={`row_formula_${i}`} defaultValue={r?.formula ?? ""} className="input font-mono" placeholder="formula: revenue - cost_of_sales" />
                   </td>
                   <td><select name={`row_sign_${i}`} defaultValue={String(r?.sign ?? 1)} className="input"><option value="1">Dr +</option><option value="-1">Cr +</option></select></td>
@@ -157,10 +215,14 @@ function TableEditor({ def, dataset }: { def: TableDefinition; dataset: string }
       </Card>
       <Card title="Sorting, grouping and filters">
         <div className="grid gap-3 sm:grid-cols-4">
-          <Field label="Sort by"><select name="sortBy" defaultValue={def.sortBy ?? ""} className="input"><option value="">(as loaded)</option>{ds.fields.map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}</select></Field>
+          <Field label="Sort by" hint="Within each group"><select name="sortBy" defaultValue={def.sortBy ?? ""} className="input"><option value="">(as loaded)</option>{ds.fields.map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}</select></Field>
           <Field label="Direction"><select name="sortDir" defaultValue={def.sortDir ?? "asc"} className="input"><option value="asc">Ascending</option><option value="desc">Descending</option></select></Field>
           <Field label="Group by (with subtotals)"><select name="groupBy" defaultValue={def.groupBy ?? ""} className="input"><option value="">No grouping</option>{ds.fields.filter((f) => f.kind !== "money").map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}</select></Field>
-          <label className="mt-6 flex items-center gap-2 text-sm"><input type="checkbox" name="totals" defaultChecked={def.totals} /> Totals for money columns</label>
+          <Field label="Then group by" hint="A second level inside the first, e.g. department then account"><select name="groupBy2" defaultValue={def.groupBy2 ?? ""} className="input"><option value="">No second level</option>{ds.fields.filter((f) => f.kind !== "money").map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}</select></Field>
+        </div>
+        <div className="mt-3 flex flex-wrap gap-6">
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="totals" defaultChecked={def.totals} /> Totals for money columns</label>
+          {ds.openings && <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="balances" defaultChecked={def.balances} /> Balance brought forward and running balance <span className="text-xs text-slate-500">(group by account, no second level)</span></label>}
         </div>
         {ds.filters.length > 0 && (
           <div className="mt-4 grid gap-3 sm:grid-cols-3">

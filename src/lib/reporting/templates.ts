@@ -90,6 +90,13 @@ export const STATEMENT_TEMPLATES: { code: string; name: string; description: str
 
 export const TABLE_TEMPLATES: { code: string; name: string; description: string; dataset: string; definition: TableDefinition }[] = [
   {
+    code: "GL-BALANCES",
+    name: "General ledger with running balances",
+    description: "Each account with its balance brought forward, every posted line with a running balance, and the balance carried forward.",
+    dataset: "gl_lines",
+    definition: { columns: [{ field: "date" }, { field: "journal" }, { field: "reference" }, { field: "description" }, { field: "debit" }, { field: "credit" }], sortBy: "date", sortDir: "asc", groupBy: "account", balances: true, totals: true, filters: {} },
+  },
+  {
     code: "GL-DETAIL",
     name: "General ledger detail by account",
     description: "Every posted line in the period, grouped by account with subtotals.",

@@ -44,9 +44,17 @@ export async function createLayoutAction(form: FormData) {
   await run("/app/reports/designer", async () => {
     const ctx = await requireTenantWrite("reports.design", "report_designer");
     const template = str(form, "template");
-    const code = str(form, "code").toUpperCase();
     const name = str(form, "name");
+    let code = str(form, "code").toUpperCase();
+    if (!code) {
+      // No code given: derive one from the template (or name) and make it unique.
+      const base = (template.startsWith("blank") ? (name || "LAYOUT") : template).toUpperCase().replace(/[^A-Z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 24) || "LAYOUT";
+      const taken = new Set((await db.reportLayout.findMany({ where: { tenantId: ctx.tenant.id, code: { startsWith: base } }, select: { code: true } })).map((l) => l.code));
+      code = base;
+      for (let n = 2; taken.has(code); n++) code = `${base}-${n}`;
+    }
     if (!/^[A-Z0-9-]{2,30}$/.test(code)) throw new UserError("Code: 2–30 letters, digits or hyphens.");
+    if (await db.reportLayout.findFirst({ where: { tenantId: ctx.tenant.id, code } })) throw new UserError(`A layout with code ${code} already exists.`);
     let kind: "STATEMENT" | "TABLE", dataset: string | null = null, definition: StatementDefinition | TableDefinition, description = "";
     const st = STATEMENT_TEMPLATES.find((t) => t.code === template);
     const tt = TABLE_TEMPLATES.find((t) => t.code === template);
@@ -108,7 +116,8 @@ function parseTableForm(form: FormData, dataset: string): TableDefinition {
   for (const f of ds.filters) { const v = str(form, `filter_${f.key}`); if (v) filters[f.key] = v; }
   return {
     columns: cols, sortBy: str(form, "sortBy") || undefined, sortDir: str(form, "sortDir") === "desc" ? "desc" : "asc",
-    groupBy: str(form, "groupBy") || undefined, totals: form.get("totals") === "on", filters,
+    groupBy: str(form, "groupBy") || undefined, groupBy2: str(form, "groupBy2") || undefined,
+    totals: form.get("totals") === "on", ...(form.get("balances") === "on" ? { balances: true } : {}), filters,
   };
 }
 

@@ -19,9 +19,26 @@ export default async function Designer({ searchParams }: { searchParams: SearchP
     <>
       <PageHeader title="Report designer" subtitle="Define your own financial statements (rows, account selections, formulas, comparatives, budgets, departments) and table reports (columns, order, grouping, totals), then run them on screen or export to Excel and PDF." />
       <Flash searchParams={searchParams} />
+      {canDesign && (
+        <section className="mb-6">
+          <h2 className="mb-1 text-lg font-semibold">Start from a template</h2>
+          <p className="mb-3 text-sm text-slate-500">One click makes your own copy, which you can then rename and change. Templates use IFRS classifications, so they work with your chart of accounts.</p>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {[...STATEMENT_TEMPLATES.map((t) => ({ ...t, kind: "Statement" })), ...TABLE_TEMPLATES.map((t) => ({ ...t, kind: `Table · ${DATASETS[t.dataset]?.label ?? t.dataset}` }))].map((t) => (
+              <form key={t.code} action={createLayoutAction} className="card flex flex-col p-4">
+                <input type="hidden" name="template" value={t.code} />
+                <span className="text-xs font-medium uppercase tracking-wide text-brand-700">{t.kind}</span>
+                <h3 className="mt-1 font-semibold">{t.name}</h3>
+                <p className="mt-1 flex-1 text-xs text-slate-500">{t.description}</p>
+                <SubmitButton className="btn-secondary btn-sm mt-3 self-start">Use this template</SubmitButton>
+              </form>
+            ))}
+          </div>
+        </section>
+      )}
       <div className="grid gap-6 lg:grid-cols-3">
-        <Card title="Layouts" pad={false} className="lg:col-span-2">
-          {layouts.length === 0 ? <Empty>No layouts yet. Start from a template on the right.</Empty> : (
+        <Card title="Your layouts" pad={false} className={canDesign ? "lg:col-span-2" : "lg:col-span-3"}>
+          {layouts.length === 0 ? <Empty>No layouts yet. Start from a template above.</Empty> : (
             <table className="table">
               <thead><tr><th>Code</th><th>Name</th><th>Type</th><th>Updated</th><th /></tr></thead>
               <tbody>
@@ -39,20 +56,20 @@ export default async function Designer({ searchParams }: { searchParams: SearchP
           )}
         </Card>
         {canDesign && (
-          <Card title="New layout">
+          <Card title="Custom start">
             <form action={createLayoutAction} className="space-y-3">
               <Field label="Start from">
                 <select name="template" className="input" required>
-                  <optgroup label="Statement templates">{STATEMENT_TEMPLATES.map((t) => <option key={t.code} value={t.code}>{t.name}</option>)}</optgroup>
-                  <optgroup label="Table templates">{TABLE_TEMPLATES.map((t) => <option key={t.code} value={t.code}>{t.name}</option>)}</optgroup>
                   <optgroup label="Blank">
                     <option value="blank-statement">Blank statement</option>
                     {Object.entries(DATASETS).map(([k, d]) => <option key={k} value={`blank-table:${k}`}>Blank table: {d.label}</option>)}
                   </optgroup>
+                  <optgroup label="Statement templates">{STATEMENT_TEMPLATES.map((t) => <option key={t.code} value={t.code}>{t.name}</option>)}</optgroup>
+                  <optgroup label="Table templates">{TABLE_TEMPLATES.map((t) => <option key={t.code} value={t.code}>{t.name}</option>)}</optgroup>
                 </select>
               </Field>
-              <Field label="Code" hint="Short unique code, e.g. PL-MGMT"><input name="code" required pattern="[A-Za-z0-9-]{2,30}" className="input uppercase" /></Field>
-              <Field label="Name" hint="Leave blank to use the template's name"><input name="name" className="input" /></Field>
+              <Field label="Name"><input name="name" className="input" placeholder="e.g. Management P&L" /></Field>
+              <Field label="Code (optional)" hint="Short unique code, e.g. PL-MGMT. Left blank, one is made for you."><input name="code" pattern="[A-Za-z0-9-]{2,30}" className="input uppercase" /></Field>
               <SubmitButton>Create</SubmitButton>
             </form>
           </Card>

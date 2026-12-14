@@ -225,6 +225,32 @@ async function main() {
   const del = await deliverNotifications({ limit: 500 });
   check(del.sent + del.skipped + del.failed > 0 && (await db.notification.count({ where: { tenantId: t.id, emailStatus: "PENDING" } })) === 0, "alert emails processed (skipped when SMTP is not configured)", del);
 
+  // ── Ledger format: balances b/f and c/f, running balance, filters, two-level grouping ──
+  const { generalLedgerTable } = await import("../src/lib/reporting/build");
+  const yStart = new Date(`${today.slice(0, 4)}-01-01T00:00:00Z`);
+  const glT = await generalLedgerTable(t, acc["1020"], { from: yStart, to, fromStr: isoDate(yStart), toStr: today });
+  const bal = glT.columns.length - 1;
+  const bf = glT.rows.find((r) => String(r.cells[0]).startsWith("Balance brought forward"))!;
+  const cf = glT.rows.find((r) => String(r.cells[0]).startsWith("Balance carried forward"))!;
+  const lineRows = glT.rows.filter((r) => r.indent === 1);
+  const netTo = (await netBalances(t.id, { to })).get(acc["1020"]) ?? 0n;
+  check(glT.columns[bal].label === "Balance" && cf.cells[bal] === netTo, "GL c/f balance equals the ledger balance at the end date", { cf: cf.cells[bal], netTo });
+  const mov = lineRows.reduce((x, r) => x + ((r.cells[4] as bigint) ?? 0n) - ((r.cells[5] as bigint) ?? 0n), 0n);
+  check((bf.cells[bal] as bigint) + mov === cf.cells[bal], "b/f + period movement = c/f");
+  check(lineRows.length > 0 && lineRows[lineRows.length - 1].cells[bal] === cf.cells[bal], "last running balance equals c/f");
+  const allT = await generalLedgerTable(t, "all", { from: yStart, to, fromStr: isoDate(yStart), toStr: today });
+  const cfs = allT.rows.filter((r) => String(r.cells[0]).startsWith("Balance carried forward")).length;
+  check(cfs > 5, "all-accounts ledger lists every account with a balance or movement", cfs);
+  const payOnly = await runTable(t.id, "gl_lines", { columns: [{ field: "date" }, { field: "source" }, { field: "debit" }, { field: "credit" }], filters: { source: "PAYROLL" } }, yStart, to, "x", []);
+  check(payOnly.rows.length > 0 && payOnly.rows.every((r) => r.cells[1] === "PAYROLL"), "source filter keeps payroll lines only", payOnly.rows.length);
+  const two = await runTable(t.id, "gl_lines", { columns: [{ field: "description" }, { field: "debit" }, { field: "credit" }], groupBy: "source", groupBy2: "account", totals: true, filters: {} }, yStart, to, "x", []);
+  const heads = two.rows.filter((r) => r.style === "heading");
+  check(heads.some((r) => !r.indent) && heads.some((r) => r.indent === 1), "two-level grouping produces nested headings", heads.length);
+  const grand = two.rows[two.rows.length - 1];
+  const topSubs = two.rows.filter((r) => r.style === "subtotal" && !r.indent);
+  check(topSubs.reduce((x, r) => x + (r.cells[1] as bigint), 0n) === grand.cells[1], "first-level subtotals add up to the grand total");
+  await expectError("balances without account grouping are refused", () => runTable(t.id, "gl_lines", { columns: [{ field: "debit" }], groupBy: "source", balances: true, filters: {} }, yStart, to, "x", []), /grouped by account/);
+
   const tb = trialBalance(await loadAccounts(t.id), await netBalances(t.id));
   check(tb.balanced, "demo trial balance still balances", { dr: tb.totalDebit, cr: tb.totalCredit });
   console.log(failures ? `\n${failures} CHECK(S) FAILED` : "\nALL V3 CHECKS PASSED");

@@ -7,6 +7,8 @@ import { formatMoney, toMinor } from "@/lib/accounting/money";
 import { isDebitNormal } from "@/lib/accounting/types";
 import { Card, Empty, PageHeader, fmtDate, sp, type SearchParams } from "@/components/ui";
 import { PrintButton } from "@/components/client";
+import { ExportLinks, ReportTableView } from "@/components/report-table";
+import { generalLedgerTable } from "@/lib/reporting/build";
 
 export const metadata = { title: "General ledger" };
 
@@ -19,8 +21,11 @@ export default async function Ledger({ searchParams }: { searchParams: SearchPar
   const accountId = sp(p.account);
   const account = accounts.find((a) => a.id === accountId);
 
-  let body: React.ReactNode = <Empty>Choose an account to view its ledger.</Empty>;
-  if (account) {
+  let body: React.ReactNode = <Empty>Choose an account, or All accounts, to view the ledger.</Empty>;
+  if (accountId === "all") {
+    const t = await generalLedgerTable(ctx.tenant, "all", range);
+    body = <div className="p-4"><ReportTableView t={t} company={ctx.tenant.legalName || ctx.tenant.name} /></div>;
+  } else if (account) {
     const [opening, lines] = await Promise.all([
       netBalances(tenantId, { to: dayBefore(range.from) }).then((m) => m.get(account.id) ?? 0n),
       db.journalLine.findMany({
@@ -61,11 +66,13 @@ export default async function Ledger({ searchParams }: { searchParams: SearchPar
 
   return (
     <>
-      <PageHeader title="General ledger" subtitle={account ? `${account.code} ${account.name} · ${fmtDate(range.from)} – ${fmtDate(range.to)} · ${ctx.tenant.baseCurrency}` : undefined} actions={<PrintButton />} />
+      <PageHeader title="General ledger" subtitle={account ? `${account.code} ${account.name} · ${fmtDate(range.from)} – ${fmtDate(range.to)} · ${ctx.tenant.baseCurrency}` : accountId === "all" ? `All accounts · ${fmtDate(range.from)} – ${fmtDate(range.to)} · ${ctx.tenant.baseCurrency}` : undefined}
+        actions={<>{(account || accountId === "all") && <ExportLinks ctx={ctx} query={`report=gl&account=${accountId}&from=${range.fromStr}&to=${range.toStr}`} />}<PrintButton /></>} />
       <form className="no-print mb-4 flex flex-wrap items-end gap-2">
         <label><span className="label">Account</span>
           <select name="account" defaultValue={accountId} className="input w-80">
             <option value="">Select…</option>
+            <option value="all">All accounts (with running balances)</option>
             {accounts.map((a) => <option key={a.id} value={a.id}>{a.code} — {a.name}</option>)}
           </select>
         </label>
