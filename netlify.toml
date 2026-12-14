@@ -1,0 +1,11 @@
+# Netlify build for Fintegra (Next.js). The Next.js adapter turns the app's
+# server pages and API routes into Netlify functions.
+[build]
+  command = "npm run build"
+  publish = ".next"
+
+[functions]
+  directory = "netlify/functions"
+
+[[plugins]]
+  package = "@netlify/plugin-nextjs"
