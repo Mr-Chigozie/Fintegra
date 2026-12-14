@@ -1,0 +1,234 @@
+/**
+ * End-to-end check of the V3 features (statements of account, tax schedules
+ * and remittances, payroll items and loans, payslips, investments and
+ * borrowings, FX revaluation, report layouts and exports, webhooks, group
+ * consolidation) against a live TEST database with the demo company.
+ * Run after scripts/e2e-enterprise.ts. NEVER run against production.
+ *
+ *   npm run e2e:v3   (on a TEST database only)
+ */
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { db } from "../src/lib/db";
+import { toMinor } from "../src/lib/accounting/money";
+import { isoDate, loadAccounts, netBalances, postJournal, postSourceJournal, rejectJournal, saveDraft, submitForApproval, type Actor } from "../src/lib/services/ledger";
+import { trialBalance } from "../src/lib/accounting/statements";
+import { approveDocument, createSettlement, rejectDocument, saveDocument, submitDocument } from "../src/lib/services/subledger";
+import { deliverNotifications } from "../src/lib/services/notifications";
+import { createBankAccount } from "../src/lib/services/treasury";
+import { addAdjustment, loadPayslips, payslipTable, preparePayRun, saveEmployee, saveEmployeeItem, savePayGroup, submitPayRun } from "../src/lib/services/payroll";
+import { statementOfAccount, statementOfAccountTable } from "../src/lib/services/statements";
+import { amountDue, createRemittance, scheduleTable, vatSchedule } from "../src/lib/services/tax";
+import { accrueInterest, createFacility, facilityRegister, postRevaluation, saveRate, setAccountCurrency, settleFacility } from "../src/lib/services/registers";
+import { createWebhook, deliverPending, verifySignature } from "../src/lib/services/webhooks";
+import { addGroupAdjustment, consolidate, createGroup, decideMembership, inviteMember } from "../src/lib/services/consolidation";
+import { provisionTenant } from "../src/lib/services/onboarding";
+import { STATEMENT_TEMPLATES, TABLE_TEMPLATES } from "../src/lib/reporting/templates";
+import { runStatementLayout } from "../src/lib/reporting/run";
+import { runTable } from "../src/lib/reporting/datasets";
+import { consolidatedTable } from "../src/lib/reporting/consolidated";
+import { toXlsx } from "../src/lib/reporting/xlsx";
+import { toPdf } from "../src/lib/reporting/pdf";
+import { toCsv } from "../src/lib/reporting/table";
+
+let failures = 0;
+const j = (v: unknown) => JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x));
+const check = (ok: boolean, label: string, detail?: unknown) => {
+  if (!ok) failures++;
+  console.log(`${ok ? "OK  " : "FAIL"} ${label}${!ok && detail !== undefined ? ` → ${j(detail)}` : ""}`);
+};
+async function expectError(label: string, fn: () => Promise<unknown>, re: RegExp) {
+  try { await fn(); check(false, label, "no error thrown"); } catch (e) { check(re.test((e as Error).message), label, (e as Error).message); }
+}
+const addDays = (d: string, n: number) => isoDate(new Date(new Date(`${d}T00:00:00Z`).getTime() + n * 86_400_000));
+
+async function main() {
+  const tag = Date.now().toString(36).toUpperCase().slice(-5);
+  const t = await db.tenant.findUniqueOrThrow({ where: { slug: "demo" } });
+  const admin = await db.user.findFirstOrThrow({ where: { tenantId: t.id }, include: { role: true } });
+  const A: Actor = { tenantId: t.id, userId: admin.id, userName: admin.name };
+  const acc = Object.fromEntries((await db.account.findMany({ where: { tenantId: t.id } })).map((a) => [a.code, a.id]));
+  const today = isoDate(new Date());
+  const monthStart = `${today.slice(0, 8)}01`;
+  const from = new Date(`${monthStart}T00:00:00Z`), to = new Date(`${today}T00:00:00Z`);
+  await db.approvalRule.updateMany({ where: { tenantId: t.id }, data: { active: false } });
+  const bank = await db.bankAccount.findFirst({ where: { tenantId: t.id, accountId: acc["1020"] } }) ?? await createBankAccount(A, { name: "Main account", accountId: acc["1020"] });
+
+  // ── Webhooks: a local receiver checks the signature ──
+  const received: { headers: Record<string, string | string[] | undefined>; body: string }[] = [];
+  const server = createServer((req, res) => { let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => { received.push({ headers: req.headers, body: b }); res.writeHead(200).end("ok"); }); });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as AddressInfo).port;
+  const secret = await createWebhook(A, { name: `Receiver ${tag}`, url: `http://127.0.0.1:${port}/hook`, events: ["document.posted", "settlement.posted"] });
+  check(secret.startsWith("whsec_"), "webhook endpoint created with a signing secret");
+
+  // ── Revenue for the statement of account and VAT ──
+  const customer = await db.party.create({ data: { tenantId: t.id, kind: "CUSTOMER", code: `V${tag}`, name: "Statement Customer Ltd", email: "ar@example.com" } });
+  const inv = await saveDocument(A, "INVOICE", { partyId: customer.id, date: today, description: "Energy", lines: [{ accountId: acc["4000"], description: "Energy", quantity: "1", unitPrice: "1000000", taxRateBp: 750 }] });
+  await submitDocument(A, inv);
+  await createSettlement(A, { kind: "RECEIPT", partyId: customer.id, bankAccountId: bank.id, date: today, wht: "0", allocations: [{ documentId: inv, amount: "400000" }] });
+  const soa = (await statementOfAccount(t.id, customer.id, from, to))!;
+  check(soa.closing === toMinor("675000"), "statement of account: 1,075,000 invoiced less 400,000 received = 675,000", soa.closing);
+  check(soa.ageing.reduce((s, x) => s + x, 0n) === soa.closing, "statement ageing totals the closing balance");
+  const soaT = statementOfAccountTable(soa, from, to, t.baseCurrency);
+  check(soaT.rows.length >= 3, "statement of account renders as a report table");
+
+  const r = await deliverPending({ tenantId: t.id });
+  check(r.sent >= 2 && received.length >= 2, "document.posted and settlement.posted delivered", { r, n: received.length });
+  const sig = String(received[0]?.headers["x-efm-signature"] ?? "");
+  check(verifySignature(secret, received[0]?.body ?? "", sig), "receiver verifies the HMAC signature");
+  check(!verifySignature(secret, (received[0]?.body ?? "") + " ", sig), "a tampered body fails verification");
+  server.close();
+
+  // ── Tax ──
+  const vat = await vatSchedule(t.id, from, to);
+  check(vat.payable === vat.ledger.output - vat.ledger.input, "VAT schedule agrees with the VAT control accounts", { payable: vat.payable, ledger: vat.ledger });
+  for (const k of ["vat", "wht", "paye", "pension", "nhf"] as const) {
+    const tbl = await scheduleTable(t, k, from, to);
+    check(!(tbl.notes ?? []).some((n) => /do not agree|DIFFERENCE/i.test(n)), `${k.toUpperCase()} schedule reconciles to the ledger`, tbl.notes);
+  }
+  const due = await amountDue(t.id, "VAT", from, to);
+  const prior = await db.taxRemittance.findFirst({ where: { tenantId: t.id, kind: "VAT", periodTo: { gte: from } } });
+  if (prior) {
+    await expectError("overlapping VAT remittance is refused (rerun)", () => createRemittance(A, { kind: "VAT", from: monthStart, to: today, date: today, bankAccountId: bank.id }), /already|overlap|Nothing|No VAT/i);
+  } else if (due.amount > 0n) {
+    const rem = await createRemittance(A, { kind: "VAT", from: monthStart, to: today, date: today, bankAccountId: bank.id, reference: `FIRS-${tag}` });
+    check(/posted/i.test(rem.message), "VAT remittance posts (no TAX approval rule)", rem.message);
+    await expectError("overlapping VAT remittance is refused", () => createRemittance(A, { kind: "VAT", from: monthStart, to: today, date: today, bankAccountId: bank.id }), /already|overlap/i);
+  } else check(true, "no VAT payable this month (skipped remittance)");
+
+  // ── Payroll: pay group, loan, one-off arrears, payslips ──
+  await savePayGroup(A, `G${tag}`, "Management");
+  const group = await db.payGroup.findFirstOrThrow({ where: { tenantId: t.id, code: `G${tag}` } });
+  const dept = await db.department.findFirst({ where: { tenantId: t.id } });
+  await saveEmployee(A, { staffNo: `L${tag}`, name: "Loan Holder", departmentId: dept?.id, basic: "500000", housing: "200000", transport: "50000", otherAllowances: "0", annualRent: "0", nhfMember: false, payGroupId: group.id, email: "staff@example.com" } as never);
+  const emp = await db.employee.findFirstOrThrow({ where: { tenantId: t.id, staffNo: `L${tag}` } });
+  const n = await db.payRun.count({ where: { tenantId: t.id } });
+  const period = `${2100 + Math.floor(n / 12)}-${String((n % 12) + 1).padStart(2, "0")}`;
+  await saveEmployeeItem(A, { employeeId: emp.id, kind: "LOAN", description: "Car loan", amount: "100000", principal: "250000", taxable: false, pensionable: false, startPeriod: period, disburseFromBankId: bank.id, disburseDate: today });
+  await saveEmployeeItem(A, { employeeId: emp.id, kind: "DEDUCTION", description: "Union dues", amount: "5000", taxable: false, pensionable: false, startPeriod: period });
+  const runId = await preparePayRun(A, period, today, group.id);
+  await addAdjustment(A, runId, { employeeId: emp.id, kind: "ARREARS", description: "Arrears", amount: "60000", taxable: true, pensionable: false });
+  const run0 = await db.payRun.findUniqueOrThrow({ where: { id: runId }, include: { payslips: true } });
+  check(run0.payslips.length === 1, "pay run includes only the pay group's employees", run0.payslips.length);
+  check(toMinor(run0.otherDeductions) === toMinor("105000"), "loan repayment and union dues are other deductions", run0.otherDeductions.toString());
+  check(toMinor(run0.gross) === toMinor("810000"), "gross includes the 60,000 arrears", run0.gross.toString());
+  await submitPayRun(A, runId);
+  const loan = await db.employeeDeduction.findFirstOrThrow({ where: { employeeId: emp.id, kind: "LOAN" } });
+  check(toMinor(loan.balance) === toMinor("150000"), "loan balance reduced from 250,000 to 150,000", loan.balance.toString());
+  const slips = await loadPayslips(t.id, runId);
+  const pdf = await toPdf(slips.map((s) => payslipTable(s, t.baseCurrency)), { company: t.name });
+  check(pdf.length > 1000 && Buffer.from(pdf.slice(0, 5)).toString() === "%PDF-", "payslip PDF generated", pdf.length);
+  const run1 = await db.payRun.findUniqueOrThrow({ where: { id: runId } });
+  check(toMinor(run1.gross) - toMinor(run1.pensionEmployee) - toMinor(run1.nhf) - toMinor(run1.paye) - toMinor(run1.otherDeductions) === toMinor(run1.net), "pay run reconciles with other deductions");
+
+  // ── Investments and borrowings ──
+  const start = addDays(today, -20);
+  const startInPeriod = await db.accountingPeriod.findFirst({ where: { tenantId: t.id, status: "OPEN", startDate: { lte: new Date(`${start}T00:00:00Z`) }, endDate: { gte: new Date(`${start}T00:00:00Z`) } } });
+  const s = startInPeriod ? start : today;
+  const fid = await createFacility(A, { kind: "INVESTMENT", reference: `FD-${tag}`, counterparty: "Bank Plc", instrument: "Fixed deposit", principal: "10000000", ratePercent: "12", dayBasis: "365", startDate: s, maturityDate: addDays(s, 90), bankAccountId: bank.id, principalAccountId: acc["1300"], accruedAccountId: acc["1130"] });
+  if (s !== today) {
+    const msg = await accrueInterest(A, fid, today);
+    check(msg.includes("65753.42") || msg.includes("65,753.42"), "20 days at 12% on 10,000,000 accrues 65,753.42", msg);
+  }
+  const reg = await facilityRegister(t.id, to);
+  check(reg.rows.some((x) => x.f.id === fid) && reg.investments.reduce((a, b) => a + b, 0n) >= toMinor("10000000"), "facility in the register and maturity profile");
+  const settle = await settleFacility(A, fid, { date: today, principal: "10000000" });
+  check(/Maturity/.test(settle), "full redemption closes the investment", settle);
+  check((await db.facility.findUniqueOrThrow({ where: { id: fid } })).status === "CLOSED", "facility status is CLOSED");
+  await expectError("cannot redeem more than outstanding", () => settleFacility(A, fid, { date: today, principal: "1" }), /outstanding|not active|closed|Nothing/i);
+
+  // ── FX revaluation: USD account 1030 holding 1,000 USD booked at 1,500 ──
+  await setAccountCurrency(A, acc["1030"], "USD");
+  await db.$transaction((tx) => postSourceJournal(tx, A, { date: to, description: `USD deposit ${tag}`, source: "TREASURY", externalRef: `usd:${tag}`, lines: [{ accountId: acc["1030"], debit: toMinor("1500000"), credit: 0n }, { accountId: acc["3000"], debit: 0n, credit: toMinor("1500000") }] }));
+  await saveRate(A, { currency: "USD", date: today, rate: "1600" });
+  const before = (await netBalances(t.id)).get(acc["1030"]) ?? 0n;
+  const usd = (Number(before) / 100 / 1500).toFixed(2);
+  const fxMsg = await postRevaluation(A, today, [{ accountId: acc["1030"], foreign: usd }]);
+  const after = (await netBalances(t.id)).get(acc["1030"]) ?? 0n;
+  check(after === toMinor(usd) * 1600n, "USD account restated at the closing rate", { before, after, usd, fxMsg });
+
+  // ── Report layouts and exports ──
+  for (const tpl of STATEMENT_TEMPLATES) {
+    const r2 = await runStatementLayout(t, tpl.definition, { from: new Date(`${today.slice(0, 4)}-01-01T00:00:00Z`), to }, tpl.name);
+    check(r2.table.rows.length > 3, `layout ${tpl.code} runs (${r2.missing.length} uncovered, ${r2.doubled.length} doubled)`);
+    if (tpl.code === "SOFP") check(r2.missing.length === 0, "SOFP template covers every balance-sheet account with a balance", r2.missing.map((a) => a.code));
+    const x = toXlsx(r2.table, { company: t.name });
+    check(x.subarray(0, 2).toString() === "PK", `layout ${tpl.code} exports to xlsx`);
+  }
+  for (const tpl of TABLE_TEMPLATES) {
+    const tb = await runTable(t.id, tpl.dataset, tpl.definition, from, to, tpl.name, []);
+    check(tb.columns.length > 0, `table layout ${tpl.code} runs (${tb.rows.length} rows)`);
+    check(toCsv(tb, { company: t.name }).length > 0, `table layout ${tpl.code} exports to CSV`);
+  }
+
+  // ── Consolidation: a 60%-owned subsidiary in USD ──
+  const plan = await db.plan.findFirstOrThrow({ where: { code: "enterprise" } });
+  const sub = await provisionTenant({ companyName: `Subsidiary ${tag}`, slug: `sub-${tag.toLowerCase()}`, businessType: "Energy", reportingFramework: t.reportingFramework, baseCurrency: "USD", fyStartMonth: t.fyStartMonth, planId: plan.id, billingCycle: "MONTHLY" as never, adminName: "Sub Admin", adminEmail: `sub-${tag}@example.com`, adminPasswordHash: "x", startActive: true, graceDays: 7 });
+  const SA: Actor = { tenantId: sub.tenant.id, userId: sub.admin.id, userName: sub.admin.name };
+  const sacc = Object.fromEntries((await db.account.findMany({ where: { tenantId: sub.tenant.id } })).map((a) => [a.code, a.id]));
+  await db.$transaction((tx) => postSourceJournal(tx, SA, { date: to, description: "Capital and sales", source: "TREASURY", externalRef: `sub:${tag}`, lines: [
+    { accountId: sacc["1020"], debit: toMinor("1000"), credit: 0n }, { accountId: sacc["3000"], debit: 0n, credit: toMinor("600") }, { accountId: sacc["4000"], debit: 0n, credit: toMinor("400") },
+  ] }));
+  const gid = await createGroup(A, { name: `Group ${tag}`, currency: t.baseCurrency, eliminationCodes: "" });
+  await inviteMember(A, gid, sub.tenant.slug, "60");
+  let c = await consolidate(t.id, gid, from, to);
+  check(c.members.length === 1, "an invited subsidiary is not consolidated before it accepts");
+  const mem = await db.consolidationMember.findFirstOrThrow({ where: { groupId: gid } });
+  await expectError("the parent cannot accept on the subsidiary's behalf", () => decideMembership(A, mem.id, "ACCEPT"), /not found/i);
+  await decideMembership(SA, mem.id, "ACCEPT");
+  c = await consolidate(t.id, gid, from, to);
+  check(c.members.length === 2, "subsidiary included after accepting");
+  const total = [...c.closing.values()].reduce((a, b) => a + b, 0n);
+  check(total === 0n, "consolidated balances net to zero", total);
+  check(c.nciEquity > 0n, "non-controlling interest recognised for the 40% outside share", c.nciEquity);
+  await addGroupAdjustment(A, gid, { date: today, description: "Test top-side", lines: "6290,100,0\n2010,0,100" });
+  for (const k of ["tb", "is", "fp"] as const) {
+    const ct = await consolidatedTable(t.id, gid, k, { from, to, fromStr: monthStart, toStr: today });
+    check(ct.rows.length > 2, `consolidated ${k} report builds`);
+    if (k === "fp") check(!(ct.notes ?? []).some((x) => /do not agree|DIFFERENCE/.test(x)), "consolidated position balances", ct.notes);
+  }
+
+  // ── Approval alerts ──
+  await db.budget.updateMany({ where: { tenantId: t.id, control: "BLOCK" }, data: { control: "WARN" } });
+  const approverRole = await db.role.findFirstOrThrow({ where: { tenantId: t.id, name: "Approver" } });
+  const apUser = await db.user.create({ data: { tenantId: t.id, email: `alerts-${tag}@demo.test`, name: "Alert Approver", passwordHash: "x", roleId: approverRole.id } });
+  const AP = { tenantId: t.id, userId: apUser.id, userName: apUser.name, roleId: approverRole.id };
+  const inbox = (userId: string, kind: string, entityId: string) => db.notification.findFirst({ where: { userId, kind, entityId } });
+  await db.approvalRule.create({ data: { tenantId: t.id, docType: "BILL", level: 1, minAmount: "0", roleId: approverRole.id } });
+  const supp = await db.party.create({ data: { tenantId: t.id, kind: "SUPPLIER", code: `N${tag}`, name: "Alert Supplier Ltd" } });
+  const billA = await saveDocument(A, "BILL", { partyId: supp.id, date: today, description: "Alert test A", lines: [{ accountId: acc["6290"], description: "x", quantity: "1", unitPrice: "1000", taxRateBp: 0 }] });
+  await submitDocument(A, billA);
+  const req = await inbox(apUser.id, "APPROVAL_REQUEST", billA);
+  check(!!req && !req.readAt && req.href === `/app/expenditure/documents/${billA}`, "submitting a bill alerts the approving role", req);
+  check(!(await inbox(admin.id, "APPROVAL_REQUEST", billA)), "the preparer is not asked to approve their own bill");
+  await approveDocument(AP, billA);
+  check(!!(await db.notification.findFirst({ where: { id: req!.id, readAt: { not: null } } })), "the open request is marked read once acted on");
+  check(!!(await inbox(admin.id, "APPROVED", billA)), "the preparer is told the bill was approved");
+  const billB = await saveDocument(A, "BILL", { partyId: supp.id, date: today, description: "Alert test B", lines: [{ accountId: acc["6290"], description: "x", quantity: "1", unitPrice: "2000", taxRateBp: 0 }] });
+  await submitDocument(A, billB);
+  await rejectDocument(AP, billB, "Wrong cost centre");
+  const rej = await inbox(admin.id, "REJECTED", billB);
+  check(!!rej && /Wrong cost centre/.test(rej.body ?? ""), "the preparer is told the bill was returned, with the reason", rej);
+  await db.tenant.update({ where: { id: t.id }, data: { requireApproval: true } });
+  const jl = (d: string, c: string) => [{ accountId: acc["6290"], debit: d, credit: "0" }, { accountId: acc["1020"], debit: "0", credit: c }];
+  const jid = await saveDraft(A, { date: today, description: `Alert journal ${tag}`, source: "MANUAL", lines: jl("500", "500") } as never);
+  await submitForApproval(A, jid);
+  check(!!(await inbox(apUser.id, "APPROVAL_REQUEST", jid)), "journal submitted for approval alerts journal approvers");
+  await rejectJournal(AP, jid, "Attach support");
+  check(!!(await inbox(admin.id, "REJECTED", jid)), "journal preparer told it was returned");
+  await submitForApproval(A, jid);
+  await postJournal(AP, jid, { approve: true });
+  check(!!(await inbox(admin.id, "APPROVED", jid)), "journal preparer told it was approved and posted");
+  await db.tenant.update({ where: { id: t.id }, data: { requireApproval: false } });
+  await db.approvalRule.updateMany({ where: { tenantId: t.id }, data: { active: false } });
+  const del = await deliverNotifications({ limit: 500 });
+  check(del.sent + del.skipped + del.failed > 0 && (await db.notification.count({ where: { tenantId: t.id, emailStatus: "PENDING" } })) === 0, "alert emails processed (skipped when SMTP is not configured)", del);
+
+  const tb = trialBalance(await loadAccounts(t.id), await netBalances(t.id));
+  check(tb.balanced, "demo trial balance still balances", { dr: tb.totalDebit, cr: tb.totalCredit });
+  console.log(failures ? `\n${failures} CHECK(S) FAILED` : "\nALL V3 CHECKS PASSED");
+  process.exitCode = failures ? 1 : 0;
+}
+
+main().catch((e) => { console.error(e); process.exit(1); }).finally(() => db.$disconnect());

@@ -1,0 +1,8 @@
+{
+  "servers": {
+    "Neon": {
+      "type": "http",
+      "url": "https://mcp.neon.tech/mcp?readonly=true&category=querying&category=schema&category=branches&projectId=old-mud-39950607"
+    }
+  }
+}

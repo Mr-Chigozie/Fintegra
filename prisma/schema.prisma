@@ -1,0 +1,1395 @@
+// AccOwn — multi-tenant double-entry accounting SaaS
+//
+// Two worlds live in this schema:
+//   1. PLATFORM  — the SaaS owner's commercial control centre (plans, rates,
+//                  subscriptions, billing, platform settings). Platform users
+//                  have NO relation to tenant accounting records.
+//   2. TENANT    — each customer company's isolated accounting workspace.
+//                  Every tenant-owned row carries tenantId.
+//
+// Ledger integrity rules (also enforced by DB triggers in prisma/harden.ts):
+//   * A posted journal entry is immutable; corrections are reversals.
+//   * Every posted entry balances (sum debits = sum credits > 0).
+//   * Posting into a locked/closed period is rejected.
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "rhel-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────────────────────── PLATFORM ─────────────────────────────
+
+enum PlatformRole {
+  SUPER_ADMIN
+  BILLING
+  SUPPORT
+}
+
+model PlatformUser {
+  id           String       @id @default(cuid())
+  email        String       @unique
+  name         String
+  passwordHash String
+  role         PlatformRole @default(SUPPORT)
+  active       Boolean      @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime     @default(now())
+
+  confirmedPayments SubscriptionPayment[]
+  auditLogs         PlatformAuditLog[]
+}
+
+/// Key/value platform configuration: branding placeholders, trial and grace
+/// defaults, announcements. Values are JSON so new keys need no migration.
+model PlatformSetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+model Plan {
+  id             String   @id @default(cuid())
+  code           String   @unique
+  name           String
+  description    String?
+  currency       String   @default("NGN")
+  monthlyPrice   Decimal  @db.Decimal(14, 2)
+  quarterlyPrice Decimal  @db.Decimal(14, 2)
+  annualPrice    Decimal  @db.Decimal(14, 2)
+  /// null = unlimited
+  maxUsers       Int?
+  maxBranches    Int?
+  storageMb      Int?
+  trialDays      Int      @default(14)
+  /// Enabled product modules (see src/lib/modules.ts)
+  modules        String[]
+  /// "Custom" plans (e.g. Enterprise) are not self-service; price is set per contract
+  isCustom       Boolean  @default(false)
+  isPublic       Boolean  @default(true)
+  isActive       Boolean  @default(true)
+  sortOrder      Int      @default(0)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  subscriptions Subscription[]
+  invoices      SubscriptionInvoice[]
+}
+
+enum BillingCycle {
+  MONTHLY
+  QUARTERLY
+  ANNUAL
+}
+
+enum SubscriptionStatus {
+  TRIAL
+  ACTIVE
+  PAST_DUE
+  SUSPENDED
+  CANCELLED
+}
+
+model Subscription {
+  id                  String             @id @default(cuid())
+  tenantId            String             @unique
+  tenant              Tenant             @relation(fields: [tenantId], references: [id])
+  planId              String
+  plan                Plan               @relation(fields: [planId], references: [id])
+  billingCycle        BillingCycle       @default(MONTHLY)
+  status              SubscriptionStatus @default(TRIAL)
+  /// Contracted price per cycle (allows discounts / enterprise contracts)
+  price               Decimal            @db.Decimal(14, 2)
+  discountPct         Decimal            @default(0) @db.Decimal(5, 2)
+  trialEndsAt         DateTime?
+  currentPeriodStart  DateTime
+  currentPeriodEnd    DateTime
+  /// Days after currentPeriodEnd with full access before going read-only
+  graceDays           Int                @default(7)
+  autoRenew           Boolean            @default(true)
+  /// Per-tenant overrides on top of the plan (null = use plan)
+  maxUsersOverride    Int?
+  maxBranchesOverride Int?
+  extraModules        String[]
+  notes               String?
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+
+  invoices SubscriptionInvoice[]
+}
+
+enum SubInvoiceStatus {
+  ISSUED
+  PAID
+  VOID
+}
+
+model SubscriptionInvoice {
+  id             String           @id @default(cuid())
+  number         String           @unique
+  tenantId       String
+  tenant         Tenant           @relation(fields: [tenantId], references: [id])
+  subscriptionId String
+  subscription   Subscription     @relation(fields: [subscriptionId], references: [id])
+  description    String
+  /// Plan and cycle applied to the subscription when this invoice is paid
+  planId         String?
+  plan           Plan?            @relation(fields: [planId], references: [id])
+  billingCycle   BillingCycle?
+  amount         Decimal          @db.Decimal(14, 2)
+  currency       String           @default("NGN")
+  periodStart    DateTime
+  periodEnd      DateTime
+  dueDate        DateTime
+  status         SubInvoiceStatus @default(ISSUED)
+  paidAt         DateTime?
+  createdAt      DateTime         @default(now())
+
+  payments SubscriptionPayment[]
+
+  @@index([tenantId])
+}
+
+enum PaymentMethod {
+  BANK_TRANSFER
+  PAYSTACK
+  FLUTTERWAVE
+  CASH
+  OTHER
+}
+
+enum PaymentStatus {
+  PENDING
+  CONFIRMED
+  REJECTED
+}
+
+model SubscriptionPayment {
+  id            String              @id @default(cuid())
+  invoiceId     String
+  invoice       SubscriptionInvoice @relation(fields: [invoiceId], references: [id])
+  amount        Decimal             @db.Decimal(14, 2)
+  method        PaymentMethod       @default(BANK_TRANSFER)
+  reference     String
+  note          String?
+  status        PaymentStatus       @default(PENDING)
+  submittedAt   DateTime            @default(now())
+  confirmedById String?
+  confirmedBy   PlatformUser?       @relation(fields: [confirmedById], references: [id])
+  confirmedAt   DateTime?
+}
+
+model PlatformAuditLog {
+  id         String        @id @default(cuid())
+  actorId    String?
+  actor      PlatformUser? @relation(fields: [actorId], references: [id])
+  action     String
+  targetType String?
+  targetId   String?
+  details    Json?
+  createdAt  DateTime      @default(now())
+
+  @@index([createdAt])
+}
+
+// ───────────────────────────── TENANT ─────────────────────────────
+
+enum TenantStatus {
+  ACTIVE
+  SUSPENDED
+  CLOSED
+}
+
+enum ReportingFramework {
+  IFRS
+  IFRS_FOR_SMES
+}
+
+model Tenant {
+  id                 String             @id @default(cuid())
+  /// Short company code used at sign-in, e.g. "acme"
+  slug               String             @unique
+  name               String
+  legalName          String?
+  rcNumber           String?
+  tin                String?
+  businessType       String             @default("GENERAL")
+  reportingFramework ReportingFramework @default(IFRS_FOR_SMES)
+  baseCurrency       String             @default("NGN")
+  /// 1-12: month the financial year starts
+  fyStartMonth       Int                @default(1)
+  email              String?
+  phone              String?
+  address            String?
+  logoUrl            String?
+  // Document placeholders
+  journalPrefix      String             @default("JV")
+  invoicePrefix      String             @default("INV")
+  invoiceFooter      String?
+  reportHeader       String?
+  reportFooter       String?
+  // Controls
+  requireApproval    Boolean            @default(false)
+  status             TenantStatus       @default(ACTIVE)
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  subscription      Subscription?
+  subInvoices       SubscriptionInvoice[]
+  users             User[]
+  roles             Role[]
+  branches          Branch[]
+  departments       Department[]
+  costCentres       CostCentre[]
+  accounts          Account[]
+  fiscalYears       FiscalYear[]
+  periods           AccountingPeriod[]
+  journals          JournalEntry[]
+  journalLines      JournalLine[]
+  sequences         DocumentSequence[]
+  auditLogs         AuditLog[]
+  attachments       Attachment[]
+  settings          TenantSetting[]
+  parties           Party[]
+  partyDocuments    PartyDocument[]
+  settlements       Settlement[]
+  approvalRules     ApprovalRule[]
+  approvalActions   ApprovalAction[]
+  budgets           Budget[]
+  budgetLines       BudgetLine[]
+  bankAccounts      BankAccount[]
+  statementLines    BankStatementLine[]
+  forecastItems     CashForecastItem[]
+  employees         Employee[]
+  payRuns           PayRun[]
+  payslips          Payslip[]
+  apiKeys           ApiKey[]
+  postingRules      PostingRule[]
+  integrationEvents IntegrationEvent[]
+
+  reportLayouts     ReportLayout[]
+  taxRemittances    TaxRemittance[]
+  payGroups         PayGroup[]
+  employeeItems     EmployeeDeduction[]
+  payAdjustments    PayRunAdjustment[]
+  facilities        Facility[]
+  facilityTxns      FacilityTransaction[]
+  currencyRates     CurrencyRate[]
+  fxRevaluations    FxRevaluation[]
+  webhookEndpoints  WebhookEndpoint[]
+  webhookDeliveries WebhookDelivery[]
+  emailLogs         EmailLog[]
+  groupsOwned       ConsolidationGroup[]  @relation("GroupOwner")
+  groupMemberships  ConsolidationMember[] @relation("GroupMember")
+  notifications     Notification[]
+}
+
+/// Configuration engine: tenant policies stored as JSON under a key
+/// (account mappings, payroll statutory rates, ...). See src/lib/policies.ts.
+model TenantSetting {
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  key       String
+  value     Json
+  updatedAt DateTime @updatedAt
+
+  @@id([tenantId, key])
+}
+
+model Role {
+  id          String   @id @default(cuid())
+  tenantId    String
+  tenant      Tenant   @relation(fields: [tenantId], references: [id])
+  name        String
+  description String?
+  /// See src/lib/permissions.ts
+  permissions String[]
+  isSystem    Boolean  @default(false)
+  users       User[]
+
+  @@unique([tenantId, name])
+}
+
+model User {
+  id           String    @id @default(cuid())
+  tenantId     String
+  tenant       Tenant    @relation(fields: [tenantId], references: [id])
+  email        String
+  name         String
+  passwordHash String
+  roleId       String
+  role         Role      @relation(fields: [roleId], references: [id])
+  active       Boolean   @default(true)
+  /// Email approval alerts and decisions (in-app alerts are always shown)
+  emailAlerts  Boolean   @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+
+  notifications Notification[]
+
+  @@unique([tenantId, email])
+}
+
+model Branch {
+  id       String        @id @default(cuid())
+  tenantId String
+  tenant   Tenant        @relation(fields: [tenantId], references: [id])
+  code     String
+  name     String
+  active   Boolean       @default(true)
+  lines    JournalLine[]
+
+  @@unique([tenantId, code])
+}
+
+model Department {
+  id            String              @id @default(cuid())
+  tenantId      String
+  tenant        Tenant              @relation(fields: [tenantId], references: [id])
+  code          String
+  name          String
+  active        Boolean             @default(true)
+  /// Organisation hierarchy (division → department → unit)
+  parentId      String?
+  parent        Department?         @relation("DeptTree", fields: [parentId], references: [id])
+  children      Department[]        @relation("DeptTree")
+  lines         JournalLine[]
+  budgetLines   BudgetLine[]
+  employees     Employee[]
+  documentLines PartyDocumentLine[]
+
+  @@unique([tenantId, code])
+}
+
+model CostCentre {
+  id       String        @id @default(cuid())
+  tenantId String
+  tenant   Tenant        @relation(fields: [tenantId], references: [id])
+  code     String
+  name     String
+  active   Boolean       @default(true)
+  lines    JournalLine[]
+
+  @@unique([tenantId, code])
+}
+
+enum AccountType {
+  ASSET
+  LIABILITY
+  EQUITY
+  INCOME
+  EXPENSE
+}
+
+/// Statement classification. Drives Statement of Financial Position,
+/// Profit or Loss, Cash Flow (indirect) and Changes in Equity layouts.
+enum AccountSubtype {
+  CASH_AND_BANK
+  RECEIVABLE
+  INVENTORY
+  PREPAYMENT
+  OTHER_CURRENT_ASSET
+  PROPERTY_PLANT_EQUIPMENT
+  ACCUMULATED_DEPRECIATION
+  INTANGIBLE_ASSET
+  OTHER_NON_CURRENT_ASSET
+  PAYABLE
+  ACCRUAL
+  TAX_PAYABLE
+  OTHER_CURRENT_LIABILITY
+  NON_CURRENT_LIABILITY
+  SHARE_CAPITAL
+  RETAINED_EARNINGS
+  OTHER_EQUITY
+  REVENUE
+  OTHER_INCOME
+  COST_OF_SALES
+  OPERATING_EXPENSE
+  DEPRECIATION_EXPENSE
+  FINANCE_COST
+  INCOME_TAX_EXPENSE
+}
+
+model Account {
+  id          String         @id @default(cuid())
+  tenantId    String
+  tenant      Tenant         @relation(fields: [tenantId], references: [id])
+  code        String
+  name        String
+  type        AccountType
+  subtype     AccountSubtype
+  description String?
+  parentId    String?
+  parent      Account?       @relation("AccountTree", fields: [parentId], references: [id])
+  children    Account[]      @relation("AccountTree")
+  /// Header accounts group others and cannot receive postings
+  isPostable  Boolean        @default(true)
+  isActive    Boolean        @default(true)
+  /// System accounts (e.g. Retained Earnings) cannot be deleted
+  isSystem    Boolean        @default(false)
+  /// Foreign-currency monetary account (null = base currency); revalued under Treasury
+  currency    String?
+  createdAt   DateTime       @default(now())
+
+  lines         JournalLine[]
+  budgetLines   BudgetLine[]
+  documentLines PartyDocumentLine[]
+  bankAccounts  BankAccount[]
+  employeeItems EmployeeDeduction[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId, type])
+}
+
+enum PeriodStatus {
+  OPEN
+  LOCKED
+  CLOSED
+}
+
+model FiscalYear {
+  id             String             @id @default(cuid())
+  tenantId       String
+  tenant         Tenant             @relation(fields: [tenantId], references: [id])
+  name           String
+  startDate      DateTime           @db.Date
+  endDate        DateTime           @db.Date
+  status         PeriodStatus       @default(OPEN)
+  closingEntryId String?            @unique
+  periods        AccountingPeriod[]
+
+  @@unique([tenantId, name])
+}
+
+model AccountingPeriod {
+  id           String         @id @default(cuid())
+  tenantId     String
+  tenant       Tenant         @relation(fields: [tenantId], references: [id])
+  fiscalYearId String
+  fiscalYear   FiscalYear     @relation(fields: [fiscalYearId], references: [id])
+  name         String
+  startDate    DateTime       @db.Date
+  endDate      DateTime       @db.Date
+  status       PeriodStatus   @default(OPEN)
+  journals     JournalEntry[]
+
+  @@unique([tenantId, startDate])
+}
+
+enum JournalStatus {
+  DRAFT
+  PENDING_APPROVAL
+  POSTED
+}
+
+enum JournalSource {
+  MANUAL
+  OPENING_BALANCE
+  ADJUSTMENT
+  ACCRUAL
+  PREPAYMENT
+  DEPRECIATION
+  PROVISION
+  REVERSAL
+  CLOSING
+  RECEIVABLES
+  PAYABLES
+  BANKING
+  PAYROLL
+  INTEGRATION
+  TREASURY
+  TAX
+}
+
+model JournalEntry {
+  id            String           @id @default(cuid())
+  tenantId      String
+  tenant        Tenant           @relation(fields: [tenantId], references: [id])
+  /// Unique per tenant, assigned at creation from DocumentSequence
+  number        String
+  date          DateTime         @db.Date
+  periodId      String
+  period        AccountingPeriod @relation(fields: [periodId], references: [id])
+  reference     String?
+  description   String
+  source        JournalSource    @default(MANUAL)
+  status        JournalStatus    @default(DRAFT)
+  totalDebit    Decimal          @default(0) @db.Decimal(20, 2)
+  totalCredit   Decimal          @default(0) @db.Decimal(20, 2)
+  createdById   String
+  submittedById String?
+  approvedById  String?
+  postedById    String?
+  postedAt      DateTime?
+  /// Idempotency key for postings from subledgers and external systems
+  externalRef   String?
+  /// If this entry reverses another
+  reversalOfId  String?          @unique
+  reversalOf    JournalEntry?    @relation("Reversal", fields: [reversalOfId], references: [id])
+  reversedBy    JournalEntry?    @relation("Reversal")
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  lines       JournalLine[]
+  attachments Attachment[]
+
+  @@unique([tenantId, number])
+  @@unique([tenantId, externalRef])
+  @@index([tenantId, date])
+  @@index([tenantId, status])
+}
+
+model JournalLine {
+  id             String             @id @default(cuid())
+  tenantId       String
+  tenant         Tenant             @relation(fields: [tenantId], references: [id])
+  journalEntryId String
+  journalEntry   JournalEntry       @relation(fields: [journalEntryId], references: [id], onDelete: Cascade)
+  lineNo         Int
+  accountId      String
+  account        Account            @relation(fields: [accountId], references: [id])
+  description    String?
+  debit          Decimal            @default(0) @db.Decimal(20, 2)
+  credit         Decimal            @default(0) @db.Decimal(20, 2)
+  branchId       String?
+  branch         Branch?            @relation(fields: [branchId], references: [id])
+  departmentId   String?
+  department     Department?        @relation(fields: [departmentId], references: [id])
+  costCentreId   String?
+  costCentre     CostCentre?        @relation(fields: [costCentreId], references: [id])
+  statementMatch BankStatementLine?
+
+  @@index([tenantId, accountId])
+  @@index([journalEntryId])
+}
+
+model Attachment {
+  id             String        @id @default(cuid())
+  tenantId       String
+  tenant         Tenant        @relation(fields: [tenantId], references: [id])
+  journalEntryId String?
+  journalEntry   JournalEntry? @relation(fields: [journalEntryId], references: [id])
+  fileName       String
+  mimeType       String
+  size           Int
+  storageKey     String
+  uploadedById   String
+  createdAt      DateTime      @default(now())
+}
+
+/// Gap-free per-tenant numbering (journals, invoices, ...)
+model DocumentSequence {
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id])
+  key      String
+  next     Int    @default(1)
+
+  @@id([tenantId, key])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  tenantId   String
+  tenant     Tenant   @relation(fields: [tenantId], references: [id])
+  userId     String?
+  userName   String?
+  action     String
+  entityType String?
+  entityId   String?
+  details    Json?
+  createdAt  DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+}
+
+// ─────────────────────── ENTERPRISE MODULES (V2) ───────────────────────
+// Every module below posts its financial effect through the central ledger
+// (src/lib/services/ledger.ts → postSourceJournal). None writes ledger rows directly.
+
+enum PartyKind {
+  CUSTOMER
+  SUPPLIER
+}
+
+/// Customers (revenue / receivables) and suppliers (expenditure / payables)
+model Party {
+  id               String    @id @default(cuid())
+  tenantId         String
+  tenant           Tenant    @relation(fields: [tenantId], references: [id])
+  kind             PartyKind
+  code             String
+  name             String
+  email            String?
+  phone            String?
+  address          String?
+  tin              String?
+  bankName         String?
+  bankAccountNo    String?
+  /// Days until a document falls due
+  paymentTermsDays Int       @default(30)
+  active           Boolean   @default(true)
+  createdAt        DateTime  @default(now())
+
+  documents   PartyDocument[]
+  settlements Settlement[]
+
+  @@unique([tenantId, kind, code])
+}
+
+enum PartyDocumentKind {
+  INVOICE
+  BILL
+}
+
+enum DocumentStatus {
+  DRAFT
+  PENDING_APPROVAL
+  POSTED
+  PAID
+  VOID
+}
+
+/// Customer invoice (Revenue module) or supplier bill (Expenditure module)
+model PartyDocument {
+  id            String            @id @default(cuid())
+  tenantId      String
+  tenant        Tenant            @relation(fields: [tenantId], references: [id])
+  kind          PartyDocumentKind
+  number        String
+  partyId       String
+  party         Party             @relation(fields: [partyId], references: [id])
+  date          DateTime          @db.Date
+  dueDate       DateTime          @db.Date
+  reference     String?
+  description   String
+  subtotal      Decimal           @default(0) @db.Decimal(20, 2)
+  taxAmount     Decimal           @default(0) @db.Decimal(20, 2)
+  total         Decimal           @default(0) @db.Decimal(20, 2)
+  amountPaid    Decimal           @default(0) @db.Decimal(20, 2)
+  status        DocumentStatus    @default(DRAFT)
+  journalId     String?
+  externalRef   String?
+  createdById   String
+  submittedById String?
+  postedAt      DateTime?
+  createdAt     DateTime          @default(now())
+
+  lines       PartyDocumentLine[]
+  allocations SettlementAllocation[]
+
+  @@unique([tenantId, kind, number])
+  @@unique([tenantId, externalRef])
+  @@index([tenantId, kind, status])
+}
+
+model PartyDocumentLine {
+  id           String        @id @default(cuid())
+  tenantId     String
+  documentId   String
+  document     PartyDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  lineNo       Int
+  accountId    String
+  account      Account       @relation(fields: [accountId], references: [id])
+  departmentId String?
+  department   Department?   @relation(fields: [departmentId], references: [id])
+  description  String
+  quantity     Decimal       @default(1) @db.Decimal(14, 4)
+  unitPrice    Decimal       @db.Decimal(20, 2)
+  amount       Decimal       @db.Decimal(20, 2)
+  /// VAT rate in basis points (750 = 7.5%)
+  taxRateBp    Int           @default(0)
+  taxAmount    Decimal       @default(0) @db.Decimal(20, 2)
+}
+
+enum SettlementKind {
+  RECEIPT
+  PAYMENT
+}
+
+/// Receipt from a customer or payment to a supplier, through a bank account
+model Settlement {
+  id            String         @id @default(cuid())
+  tenantId      String
+  tenant        Tenant         @relation(fields: [tenantId], references: [id])
+  kind          SettlementKind
+  number        String
+  partyId       String
+  party         Party          @relation(fields: [partyId], references: [id])
+  bankAccountId String
+  bankAccount   BankAccount    @relation(fields: [bankAccountId], references: [id])
+  date          DateTime       @db.Date
+  amount        Decimal        @db.Decimal(20, 2)
+  /// Withholding tax deducted at source (payments only)
+  whtAmount     Decimal        @default(0) @db.Decimal(20, 2)
+  reference     String?
+  description   String?
+  status        DocumentStatus @default(DRAFT)
+  journalId     String?
+  createdById   String
+  submittedById String?
+  postedAt      DateTime?
+  createdAt     DateTime       @default(now())
+
+  allocations SettlementAllocation[]
+
+  @@unique([tenantId, kind, number])
+  @@index([tenantId, kind, status])
+}
+
+model SettlementAllocation {
+  id           String        @id @default(cuid())
+  tenantId     String
+  settlementId String
+  settlement   Settlement    @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+  documentId   String
+  document     PartyDocument @relation(fields: [documentId], references: [id])
+  amount       Decimal       @db.Decimal(20, 2)
+}
+
+/// Approval matrix: who approves what, from which amount, in which order
+model ApprovalRule {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  /// INVOICE | BILL | RECEIPT | PAYMENT | BUDGET | PAYROLL
+  docType   String
+  /// Applies when the document total is at least this amount
+  minAmount Decimal  @default(0) @db.Decimal(20, 2)
+  level     Int
+  roleId    String
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  @@index([tenantId, docType])
+}
+
+model ApprovalAction {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  docType   String
+  docId     String
+  level     Int
+  userId    String
+  userName  String
+  /// APPROVED | REJECTED
+  decision  String
+  comment   String?
+  /// Approvals belong to one submission; resubmission starts a new round
+  round     Int      @default(1)
+  createdAt DateTime @default(now())
+
+  @@index([tenantId, docType, docId])
+}
+
+enum BudgetControl {
+  NONE
+  WARN
+  BLOCK
+}
+
+model Budget {
+  id            String         @id @default(cuid())
+  tenantId      String
+  tenant        Tenant         @relation(fields: [tenantId], references: [id])
+  fiscalYearId  String
+  name          String
+  status        DocumentStatus @default(DRAFT)
+  control       BudgetControl  @default(WARN)
+  createdById   String
+  submittedById String?
+  approvedAt    DateTime?
+  createdAt     DateTime       @default(now())
+
+  lines BudgetLine[]
+
+  @@unique([tenantId, fiscalYearId, name])
+}
+
+model BudgetLine {
+  id           String      @id @default(cuid())
+  tenantId     String
+  tenant       Tenant      @relation(fields: [tenantId], references: [id])
+  budgetId     String
+  budget       Budget      @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  accountId    String
+  account      Account     @relation(fields: [accountId], references: [id])
+  departmentId String?
+  department   Department? @relation(fields: [departmentId], references: [id])
+  /// Annual allocation, phased evenly across the year's periods
+  amount       Decimal     @db.Decimal(20, 2)
+
+  @@unique([budgetId, accountId, departmentId])
+}
+
+model BankAccount {
+  id            String   @id @default(cuid())
+  tenantId      String
+  tenant        Tenant   @relation(fields: [tenantId], references: [id])
+  name          String
+  bankName      String?
+  accountNumber String?
+  /// The ledger account (Cash and bank) this bank account posts to
+  accountId     String
+  account       Account  @relation(fields: [accountId], references: [id])
+  active        Boolean  @default(true)
+  createdAt     DateTime @default(now())
+
+  statementLines BankStatementLine[]
+  settlements    Settlement[]
+  facilities     Facility[]
+  remittances    TaxRemittance[]
+
+  @@unique([tenantId, accountId])
+}
+
+model BankStatementLine {
+  id                   String       @id @default(cuid())
+  tenantId             String
+  tenant               Tenant       @relation(fields: [tenantId], references: [id])
+  bankAccountId        String
+  bankAccount          BankAccount  @relation(fields: [bankAccountId], references: [id])
+  date                 DateTime     @db.Date
+  description          String
+  reference            String?
+  /// Positive = money in, negative = money out
+  amount               Decimal      @db.Decimal(20, 2)
+  matchedJournalLineId String?      @unique
+  matchedLine          JournalLine? @relation(fields: [matchedJournalLineId], references: [id])
+  importBatch          String
+  /// Bank feed transaction id; repeated feed deliveries are ignored
+  externalId           String?
+  createdAt            DateTime     @default(now())
+
+  @@unique([bankAccountId, externalId])
+  @@index([tenantId, bankAccountId, date])
+}
+
+/// Manual treasury forecast items (expected inflows/outflows not yet in a subledger)
+model CashForecastItem {
+  id          String   @id @default(cuid())
+  tenantId    String
+  tenant      Tenant   @relation(fields: [tenantId], references: [id])
+  date        DateTime @db.Date
+  description String
+  /// Positive = inflow, negative = outflow
+  amount      Decimal  @db.Decimal(20, 2)
+  createdAt   DateTime @default(now())
+}
+
+model Employee {
+  id              String      @id @default(cuid())
+  tenantId        String
+  tenant          Tenant      @relation(fields: [tenantId], references: [id])
+  staffNo         String
+  name            String
+  email           String?
+  departmentId    String?
+  department      Department? @relation(fields: [departmentId], references: [id])
+  /// Monthly amounts
+  basic           Decimal     @db.Decimal(20, 2)
+  housing         Decimal     @default(0) @db.Decimal(20, 2)
+  transport       Decimal     @default(0) @db.Decimal(20, 2)
+  otherAllowances Decimal     @default(0) @db.Decimal(20, 2)
+  /// Annual rent paid, for rent relief
+  annualRent      Decimal     @default(0) @db.Decimal(20, 2)
+  pensionPin      String?
+  taxId           String?
+  nhfMember       Boolean     @default(false)
+  bankName        String?
+  bankAccountNo   String?
+  /// Pension fund administrator, for the pension remittance schedule
+  pfaName         String?
+  payGroupId      String?
+  payGroup        PayGroup?   @relation(fields: [payGroupId], references: [id])
+  active          Boolean     @default(true)
+  createdAt       DateTime    @default(now())
+
+  payslips    Payslip[]
+  items       EmployeeDeduction[]
+  adjustments PayRunAdjustment[]
+
+  @@unique([tenantId, staffNo])
+}
+
+model PayRun {
+  id               String         @id @default(cuid())
+  tenantId         String
+  tenant           Tenant         @relation(fields: [tenantId], references: [id])
+  /// YYYY-MM
+  period           String
+  payDate          DateTime       @db.Date
+  status           DocumentStatus @default(DRAFT)
+  gross            Decimal        @default(0) @db.Decimal(20, 2)
+  net              Decimal        @default(0) @db.Decimal(20, 2)
+  paye             Decimal        @default(0) @db.Decimal(20, 2)
+  pensionEmployee  Decimal        @default(0) @db.Decimal(20, 2)
+  pensionEmployer  Decimal        @default(0) @db.Decimal(20, 2)
+  nhf              Decimal        @default(0) @db.Decimal(20, 2)
+  /// Loan repayments and other post-tax deductions
+  otherDeductions  Decimal        @default(0) @db.Decimal(20, 2)
+  /// Pay group run (null = employees without a pay group)
+  payGroupId       String?
+  payGroup         PayGroup?      @relation(fields: [payGroupId], references: [id])
+  /// payGroupId or "" so there is one run per period per group
+  groupKey         String         @default("")
+  journalId        String?
+  paymentJournalId String?
+  createdById      String
+  submittedById    String?
+  postedAt         DateTime?
+  createdAt        DateTime       @default(now())
+
+  payslips    Payslip[]
+  adjustments PayRunAdjustment[]
+
+  @@unique([tenantId, period, groupKey])
+}
+
+model Payslip {
+  id              String    @id @default(cuid())
+  tenantId        String
+  tenant          Tenant    @relation(fields: [tenantId], references: [id])
+  payRunId        String
+  payRun          PayRun    @relation(fields: [payRunId], references: [id], onDelete: Cascade)
+  employeeId      String
+  employee        Employee  @relation(fields: [employeeId], references: [id])
+  departmentId    String?
+  gross           Decimal   @db.Decimal(20, 2)
+  pensionEmployee Decimal   @db.Decimal(20, 2)
+  pensionEmployer Decimal   @db.Decimal(20, 2)
+  nhf             Decimal   @db.Decimal(20, 2)
+  paye            Decimal   @db.Decimal(20, 2)
+  otherDeductions Decimal   @default(0) @db.Decimal(20, 2)
+  net             Decimal   @db.Decimal(20, 2)
+  detail          Json
+  emailedAt       DateTime?
+
+  @@unique([payRunId, employeeId])
+}
+
+/// Integration: hashed API keys for external modules (procurement, stores, HR, power billing, projects)
+model ApiKey {
+  id          String    @id @default(cuid())
+  tenantId    String
+  tenant      Tenant    @relation(fields: [tenantId], references: [id])
+  name        String
+  /// First characters, shown so keys can be told apart
+  prefix      String
+  hash        String    @unique
+  createdById String
+  lastUsedAt  DateTime?
+  revokedAt   DateTime?
+  createdAt   DateTime  @default(now())
+
+  events IntegrationEvent[]
+}
+
+/// Transaction rules: an external event code maps to an automatic accounting entry
+model PostingRule {
+  id                String   @id @default(cuid())
+  tenantId          String
+  tenant            Tenant   @relation(fields: [tenantId], references: [id])
+  eventCode         String
+  description       String
+  debitAccountCode  String
+  creditAccountCode String
+  active            Boolean  @default(true)
+  createdAt         DateTime @default(now())
+
+  @@unique([tenantId, eventCode])
+}
+
+model IntegrationEvent {
+  id           String   @id @default(cuid())
+  tenantId     String
+  tenant       Tenant   @relation(fields: [tenantId], references: [id])
+  apiKeyId     String?
+  apiKey       ApiKey?  @relation(fields: [apiKeyId], references: [id])
+  sourceSystem String
+  externalRef  String
+  eventCode    String?
+  payload      Json
+  /// POSTED | PENDING_APPROVAL | REJECTED
+  status       String
+  journalId    String?
+  error        String?
+  createdAt    DateTime @default(now())
+
+  @@unique([tenantId, externalRef])
+  @@index([tenantId, createdAt])
+}
+
+// ───────────────────── ENTERPRISE MODULES (V3) ─────────────────────
+// Report designer, tax, payroll extensions, treasury registers, FX,
+// webhooks and group consolidation. Postings still go through
+// postSourceJournal; nothing here writes ledger rows directly.
+
+enum ReportLayoutKind {
+  STATEMENT
+  TABLE
+}
+
+/// Format engine: an administrator-defined statement (rows of account
+/// selections, formulas and columns) or table (dataset, columns, sort, grouping).
+model ReportLayout {
+  id          String           @id @default(cuid())
+  tenantId    String
+  tenant      Tenant           @relation(fields: [tenantId], references: [id])
+  code        String
+  name        String
+  kind        ReportLayoutKind
+  /// TABLE layouts: the dataset they read (see src/lib/reporting/datasets.ts)
+  dataset     String?
+  /// See src/lib/reporting/layout.ts for the shape
+  definition  Json
+  description String?
+  active      Boolean          @default(true)
+  createdById String
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  @@unique([tenantId, code])
+}
+
+enum TaxKind {
+  VAT
+  WHT
+  PAYE
+  PENSION
+  NHF
+}
+
+/// Payment of a statutory liability for a period, through the approval matrix (doc type TAX)
+model TaxRemittance {
+  id            String         @id @default(cuid())
+  tenantId      String
+  tenant        Tenant         @relation(fields: [tenantId], references: [id])
+  kind          TaxKind
+  periodFrom    DateTime       @db.Date
+  periodTo      DateTime       @db.Date
+  date          DateTime       @db.Date
+  /// Cash paid
+  amount        Decimal        @db.Decimal(20, 2)
+  /// VAT only: input VAT offset against output VAT in the same entry
+  offset        Decimal        @default(0) @db.Decimal(20, 2)
+  bankAccountId String
+  bankAccount   BankAccount    @relation(fields: [bankAccountId], references: [id])
+  reference     String?
+  status        DocumentStatus @default(DRAFT)
+  journalId     String?
+  createdById   String
+  submittedById String?
+  postedAt      DateTime?
+  createdAt     DateTime       @default(now())
+
+  @@index([tenantId, kind])
+}
+
+model PayGroup {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  code      String
+  name      String
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  employees Employee[]
+  payRuns   PayRun[]
+
+  @@unique([tenantId, code])
+}
+
+enum EmployeeItemKind {
+  /// Recurring allowance or earning
+  EARNING
+  /// Recurring post-tax deduction (union dues, cooperative, ...)
+  DEDUCTION
+  /// Staff loan recovered by instalments
+  LOAN
+}
+
+/// Recurring pay items per employee
+model EmployeeDeduction {
+  id                    String           @id @default(cuid())
+  tenantId              String
+  tenant                Tenant           @relation(fields: [tenantId], references: [id])
+  employeeId            String
+  employee              Employee         @relation(fields: [employeeId], references: [id])
+  kind                  EmployeeItemKind
+  description           String
+  /// Monthly amount (loans: instalment)
+  amount                Decimal          @db.Decimal(20, 2)
+  /// Loans: principal still to recover
+  balance               Decimal          @default(0) @db.Decimal(20, 2)
+  /// Loans: principal disbursed
+  principal             Decimal          @default(0) @db.Decimal(20, 2)
+  /// Earnings only
+  taxable               Boolean          @default(true)
+  pensionable           Boolean          @default(false)
+  /// Earnings: expense account. Deductions: payable account. Loans: staff loan receivable.
+  accountId             String
+  account               Account          @relation(fields: [accountId], references: [id])
+  /// YYYY-MM first and (optional) last period
+  startPeriod           String
+  endPeriod             String?
+  active                Boolean          @default(true)
+  disbursementJournalId String?
+  createdAt             DateTime         @default(now())
+
+  @@index([tenantId, employeeId])
+}
+
+/// One-off items on a draft pay run: arrears, bonuses, one-off deductions
+model PayRunAdjustment {
+  id          String   @id @default(cuid())
+  tenantId    String
+  tenant      Tenant   @relation(fields: [tenantId], references: [id])
+  payRunId    String
+  payRun      PayRun   @relation(fields: [payRunId], references: [id], onDelete: Cascade)
+  employeeId  String
+  employee    Employee @relation(fields: [employeeId], references: [id])
+  /// ARREARS | BONUS | DEDUCTION
+  kind        String
+  description String
+  amount      Decimal  @db.Decimal(20, 2)
+  taxable     Boolean  @default(true)
+  pensionable Boolean  @default(false)
+  createdAt   DateTime @default(now())
+}
+
+enum FacilityKind {
+  INVESTMENT
+  BORROWING
+}
+
+/// Investment and borrowing registers
+model Facility {
+  id                 String       @id @default(cuid())
+  tenantId           String
+  tenant             Tenant       @relation(fields: [tenantId], references: [id])
+  kind               FacilityKind
+  reference          String
+  counterparty       String
+  /// Fixed deposit, treasury bill, term loan, overdraft, ...
+  instrument         String
+  principal          Decimal      @db.Decimal(20, 2)
+  /// Principal not yet repaid / redeemed
+  outstanding        Decimal      @default(0) @db.Decimal(20, 2)
+  /// Annual simple interest rate, basis points
+  rateBp             Int
+  /// Day-count denominator (365 or 360)
+  dayBasis           Int          @default(365)
+  startDate          DateTime     @db.Date
+  maturityDate       DateTime     @db.Date
+  bankAccountId      String
+  bankAccount        BankAccount  @relation(fields: [bankAccountId], references: [id])
+  /// Investment asset or borrowing liability
+  principalAccountId String
+  /// Interest income or finance cost
+  interestAccountId  String
+  /// Accrued interest receivable or interest payable
+  accruedAccountId   String
+  /// Interest accrued up to and including this date
+  accruedTo          DateTime?    @db.Date
+  /// Accrued and not yet settled
+  accruedInterest    Decimal      @default(0) @db.Decimal(20, 2)
+  /// ACTIVE | CLOSED
+  status             String       @default("ACTIVE")
+  createdById        String
+  createdAt          DateTime     @default(now())
+
+  transactions FacilityTransaction[]
+
+  @@unique([tenantId, reference])
+}
+
+model FacilityTransaction {
+  id         String   @id @default(cuid())
+  tenantId   String
+  tenant     Tenant   @relation(fields: [tenantId], references: [id])
+  facilityId String
+  facility   Facility @relation(fields: [facilityId], references: [id])
+  /// OPEN | ACCRUAL | REPAYMENT | MATURITY
+  kind       String
+  date       DateTime @db.Date
+  principal  Decimal  @default(0) @db.Decimal(20, 2)
+  interest   Decimal  @default(0) @db.Decimal(20, 2)
+  journalId  String?
+  createdAt  DateTime @default(now())
+
+  @@index([tenantId, facilityId])
+}
+
+/// Exchange rates: units of base currency per one unit of `currency`
+model CurrencyRate {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  currency  String
+  date      DateTime @db.Date
+  rate      Decimal  @db.Decimal(20, 8)
+  createdAt DateTime @default(now())
+
+  @@unique([tenantId, currency, date])
+}
+
+/// Month-end retranslation of foreign-currency monetary accounts (IAS 21)
+model FxRevaluation {
+  id          String   @id @default(cuid())
+  tenantId    String
+  tenant      Tenant   @relation(fields: [tenantId], references: [id])
+  date        DateTime @db.Date
+  journalId   String?
+  totalGain   Decimal  @db.Decimal(20, 2)
+  createdById String
+  createdAt   DateTime @default(now())
+
+  lines FxRevaluationLine[]
+}
+
+model FxRevaluationLine {
+  id             String        @id @default(cuid())
+  revaluationId  String
+  revaluation    FxRevaluation @relation(fields: [revaluationId], references: [id], onDelete: Cascade)
+  accountId      String
+  currency       String
+  foreignBalance Decimal       @db.Decimal(20, 2)
+  rate           Decimal       @db.Decimal(20, 8)
+  revalued       Decimal       @db.Decimal(20, 2)
+  ledgerBalance  Decimal       @db.Decimal(20, 2)
+  difference     Decimal       @db.Decimal(20, 2)
+}
+
+/// Outbound notifications to procurement, stores, HR, power billing and project systems
+model WebhookEndpoint {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  name      String
+  url       String
+  /// Shared secret for the HMAC signature (shown once to the administrator)
+  secret    String
+  events    String[]
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  deliveries WebhookDelivery[]
+}
+
+/// Outbox: written in the same transaction as the business change, delivered after commit
+model WebhookDelivery {
+  id            String          @id @default(cuid())
+  tenantId      String
+  tenant        Tenant          @relation(fields: [tenantId], references: [id])
+  endpointId    String
+  endpoint      WebhookEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+  event         String
+  payload       Json
+  /// PENDING | DELIVERED | FAILED
+  status        String          @default("PENDING")
+  attempts      Int             @default(0)
+  responseCode  Int?
+  lastError     String?
+  nextAttemptAt DateTime        @default(now())
+  deliveredAt   DateTime?
+  createdAt     DateTime        @default(now())
+
+  @@index([status, nextAttemptAt])
+  @@index([tenantId, createdAt])
+}
+
+model EmailLog {
+  id         String   @id @default(cuid())
+  tenantId   String
+  tenant     Tenant   @relation(fields: [tenantId], references: [id])
+  to         String
+  subject    String
+  /// SENT | FAILED
+  status     String
+  error      String?
+  entityType String?
+  entityId   String?
+  userId     String?
+  createdAt  DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+}
+
+/// A reporting group owned by the parent company; members join by accepting in their own workspace
+model ConsolidationGroup {
+  id               String   @id @default(cuid())
+  tenantId         String
+  tenant           Tenant   @relation("GroupOwner", fields: [tenantId], references: [id])
+  name             String
+  /// Presentation currency (normally the parent's base currency)
+  currency         String
+  /// Intercompany account codes eliminated on consolidation
+  eliminationCodes String[]
+  createdAt        DateTime @default(now())
+
+  members     ConsolidationMember[]
+  adjustments ConsolidationAdjustment[]
+}
+
+model ConsolidationMember {
+  id             String             @id @default(cuid())
+  groupId        String
+  group          ConsolidationGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  memberTenantId String
+  memberTenant   Tenant             @relation("GroupMember", fields: [memberTenantId], references: [id])
+  /// Group's ownership share, basis points (10000 = 100%)
+  ownershipBp    Int                @default(10000)
+  /// INVITED | ACTIVE | DECLINED | REVOKED
+  status         String             @default("INVITED")
+  invitedById    String
+  decidedById    String?
+  decidedAt      DateTime?
+  createdAt      DateTime           @default(now())
+
+  @@unique([groupId, memberTenantId])
+}
+
+/// Group-level (top-side) entries: investment elimination, goodwill, other consolidation adjustments
+model ConsolidationAdjustment {
+  id          String             @id @default(cuid())
+  groupId     String
+  group       ConsolidationGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  date        DateTime           @db.Date
+  description String
+  /// [{ accountCode, debit, credit }] as decimal strings
+  lines       Json
+  createdById String
+  createdAt   DateTime           @default(now())
+}
+
+/// In-app alert for one user, also emailed after the change commits (outbox)
+model Notification {
+  id          String    @id @default(cuid())
+  tenantId    String
+  tenant      Tenant    @relation(fields: [tenantId], references: [id])
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// APPROVAL_REQUEST | APPROVED | REJECTED
+  kind        String
+  title       String
+  body        String?
+  href        String?
+  /// Document the alert is about (docType from the approval matrix, or JOURNAL)
+  entityType  String?
+  entityId    String?
+  readAt      DateTime?
+  /// PENDING | SENDING | SENT | SKIPPED | FAILED
+  emailStatus String    @default("PENDING")
+  emailedAt   DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([userId, readAt])
+  @@index([emailStatus, createdAt])
+  @@index([tenantId, entityType, entityId])
+}

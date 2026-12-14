@@ -1,0 +1,17 @@
+node_modules/
+.next/
+out/
+.env
+.env.local
+.env.production.local
+*.tsbuildinfo
+next-env.d.ts
+uploads/
+.neon
+
+# Local Netlify folder
+.netlify
+
+# Personal documents and temporary scripts (not part of the app)
+business-plan-*
+scripts/_tmp_*

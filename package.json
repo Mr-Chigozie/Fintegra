@@ -1,0 +1,46 @@
+{
+  "name": "accown",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Fintegra, enterprise financial management: multi-tenant double-entry ledger with revenue, expenditure, budget, treasury, payroll and integration modules (IFRS / IFRS for SMEs)",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "db:push": "prisma db push",
+    "db:harden": "tsx prisma/harden.ts",
+    "db:seed": "tsx prisma/seed.ts",
+    "db:setup": "prisma db push && tsx prisma/harden.ts && tsx prisma/seed.ts && tsx scripts/upgrade-v2.ts",
+    "postinstall": "prisma generate",
+    "db:upgrade": "tsx scripts/upgrade-v2.ts",
+    "e2e:v3": "tsx --require ./scripts/server-only-stub.cjs --env-file=.env scripts/e2e-v3.ts"
+  },
+  "dependencies": {
+    "@neon/config": "^1.14.18",
+    "@neon/env": "^2.1.21",
+    "@prisma/client": "~6.19.3",
+    "bcryptjs": "^3.0.2",
+    "jose": "^6.1.0",
+    "next": "~15.5.29",
+    "nodemailer": "^10.6.6",
+    "pdf-lib": "^1.17.1",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "server-only": "^0.0.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/node": "^22",
+    "@types/nodemailer": "^8.0.2",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "prisma": "~6.19.3",
+    "tailwindcss": "^4.3.5",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0",
+    "vitest": "^4.1.12"
+  }
+}
